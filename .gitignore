@@ -1,0 +1,13 @@
+# wypn build artifacts, reproduction bundles & reports
+.wypn-build/
+.wypn-repro/
+report.json
+
+# Compiled binaries (anchored so runner/cmd/wypn/ source directory is never ignored)
+*.exe
+/wypn
+/runner/wypn
+
+# OS metadata
+.DS_Store
+Thumbs.db

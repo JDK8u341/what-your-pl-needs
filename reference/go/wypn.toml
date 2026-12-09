@@ -1,0 +1,13 @@
+[language]
+name = "Go (Clean-Room Reference)"
+version = "1.24"
+paradigm = "imperative-systems"
+host_runtime = "native"
+
+[lifecycle]
+build_cmd = ["go", "build", "-o", "{build_dir}/{id}-{slug}{exe}", "./cmd/{id}-{slug}"]
+run_cmd = ["{build_dir}/{id}-{slug}{exe}"]
+build_dir = ".wypn-build"
+calibrate_cmd = ["{build_dir}/01-mininl{exe}"]
+workdir = "."
+build_timeout_sec = 120
