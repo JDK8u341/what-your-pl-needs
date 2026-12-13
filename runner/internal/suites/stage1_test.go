@@ -6,9 +6,9 @@ import (
 )
 
 func TestStage1SuitesStructuralIntegrity(t *testing.T) {
-	all := DefaultRegistry().All()
-	if len(all) != 10 {
-		t.Fatalf("DefaultRegistry has %d suites, want 10", len(all))
+	all, err := DefaultRegistry().Select("1-10")
+	if err != nil || len(all) != 10 {
+		t.Fatalf("Select(1-10) = (%d suites, %v), want 10", len(all), err)
 	}
 
 	wantSlugs := []string{

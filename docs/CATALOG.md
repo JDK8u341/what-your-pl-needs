@@ -8,8 +8,8 @@
 ## 1. 阅读与使用指南
 
 - **实现进度说明**：
-  - **Stage 1（`#01–#10`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现均已落地，表中题号可直接跳转至对应 `SPEC.md`。
-  - **Stage 2–10（`#11–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
+  - **Stage 1 + Stage 2（`#01–#20`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现（`coreio..tapx` + `jsonx..logx`，`Passed = 20/20, Progress = 20`）均已落地，表中题号可直接跳转至对应 `SPEC.md`。
+  - **Stage 3–10（`#21–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
 - **单调性与无环保证**：全表 100 题满足严格单调宿主层（`L0 → L6`）、零逆向/自环依赖（`dep < id`）、零同质换皮重复、以及 100% 自动化无肉眼黑盒预言机。
 
 ---
@@ -45,16 +45,16 @@
 | [`#08`](../challenges/08-csvkit/SPEC.md) | 流式 RFC 4180 CSV 处理器 (`csvkit`) | S1 | `L1` | 跨行引号状态机流式解析、列投影与流式哈希连接 | `DP-01/06` | `#01,#02,#04`–`#06` | RFC 4180 黄金向量 + 50MB 常量内存流 |
 | [`#09`](../challenges/09-statcalc/SPEC.md) | 数值稳定统计与定点账本 (`statcalc`) | S1 | `L1` | Welford 在线方差、Kahan 补偿求和、IEEE-754 边界与 64 位定点十进制 | `DP-14` | `#04,#06,#08` | 高偏移抗抵消向量 + `NaN`/`Inf` + 精确分币账本 |
 | [`#10`](../challenges/10-tap-check/SPEC.md) | TAP v14 解析与断言基座 (`tap-check`) | S1 | `L1` | 首个多模块包组织、缩进层级解析、语言内可复用断言发射库 | `DP-04/15` | `#01,#02,#04,#05` | TAP Version 14 官方规范语料 |
-| `#11` | 严格 RFC 8259 JSON 编解码 (`jsoncodec`) | S2 | `L1` | 异构递归值树、递归下降防爆栈、UTF-16 代理对、RFC 8785 JCS 规范化 | `DP-02/03/14` | `#02,#04`–`#06,#09,#10` | `nst/JSONTestSuite` (`y_`/`n_`/`i_`) + JCS |
-| `#12` | 声明式 CLI 参数与子命令 (`cli-spec`) | S2 | `L1` | 模式驱动配置绑定、类型校验强转、子命令路由与自动帮助生成 | `DP-04` | `#03,#05,#10,#11` | JSON CLI Spec 驱动 + POSIX/GNU 选项边界 |
-| `#13` | TOML v1.0 配置与分层合并 (`toml-cfg`) | S2 | `L1` | 路径索引嵌套树构建、重定义冲突检测、本地日期字面量与来源追踪 | `DP-04/13` | `#02,#05,#11,#12` | 官方 `toml-lang/toml-test` v1.0 编解码套件 |
-| `#14` | JSON Pointer 与原子补丁 (`json-patch`) | S2 | `L1` | 全有或全无事务回滚（CoW/持久共享/撤销日志）与深结构相等 | `DP-04/13` | `#11,#12` | RFC 6901/6902 + `json-patch-tests` + 原子回滚 |
-| `#15` | JSON Schema 核心校验器 (`json-schema`) | S2 | `L1` | 自引用 `$ref` 循环图解引用与防环、布尔组合子、全量错误路径聚合 | `DP-03/04/13` | `#05,#11,#12,#14` | `JSON-Schema-Test-Suite` Draft 2020-12 核心集 |
-| `#16` | Mustache 逻辑无关模板 (`mustache`) | S2 | `L1` | 词法上下文栈查找、动态定界符切换、缩进保留递归局部模板 | `DP-03/04` | `#02,#04,#11,#12` | 官方 `mustache/spec` 全套 JSON 向量 |
-| `#17` | 流式 XML 1.0 拉取解析 (`xml-stream`) | S2 | `L1` | StAX 拉取事件流、混合内容、`xmlns` 词法作用域栈、Billion-Laughs 防护与 C14N | `DP-02/03/06` | `#01,#02,#04,#05,#11,#12` | W3C/OASIS XML 1.0 核心集 + 50MB 常数 RSS + DTD 炸弹拒收 |
-| `#18` | Unicode 字素簇与宽字符排版 (`grapheme-fmt`) | S2 | `L1` | UCD 区间二分查表状态机、UAX #29 扩展字素簇与东亚双宽排版对齐 | `DP-02` | `#02,#04,#12` | Unicode UAX #29 官方 `GraphemeBreakTest.txt` |
-| `#19` | 源码跨度结构化诊断渲染 (`errdiag`) | S2 | `L1` | 字节偏移↔显示列几何投影、多行重叠跨度渲染与 SARIF/JSON 导出 | `DP-02/04` | `#02,#06,#11,#12,#18` | 多字节/Tab/EOF/重叠跨度黄金快照 + `NO_COLOR` |
-| `#20` | 结构化日志与时钟/UUIDv7 (`structlog`) | S2 | `L2` | 可注入宿主时钟/CSPRNG 抽象、RFC 9562 UUIDv7 位打包、多目标轮转 | `DP-05/07` | `#03`–`#05,#11`–`#13` | RFC 9562 App. A.6 + 虚拟时钟注入 + 轮转校验 |
+| [`#11`](../challenges/11-jsoncodec/SPEC.md) | 严格 RFC 8259 JSON 编解码 (`jsoncodec`) | S2 | `L1` | 异构递归值树、递归下降防爆栈、UTF-16 代理对、RFC 8785 JCS 规范化 | `DP-02/03/14` | `#02,#04`–`#06,#09,#10` | `nst/JSONTestSuite` (`y_`/`n_`/`i_`) + JCS |
+| [`#12`](../challenges/12-cli-spec/SPEC.md) | 声明式 CLI 参数与子命令 (`cli-spec`) | S2 | `L1` | 模式驱动配置绑定、类型校验强转、子命令路由与自动帮助生成 | `DP-04` | `#03,#05,#10,#11` | JSON CLI Spec 驱动 + POSIX/GNU 选项边界 |
+| [`#13`](../challenges/13-toml-cfg/SPEC.md) | TOML v1.0 配置与分层合并 (`toml-cfg`) | S2 | `L1` | 路径索引嵌套树构建、重定义冲突检测、本地日期字面量与来源追踪 | `DP-04/13` | `#02,#05,#11,#12` | 官方 `toml-lang/toml-test` v1.0 编解码套件 |
+| [`#14`](../challenges/14-json-patch/SPEC.md) | JSON Pointer 与原子补丁 (`json-patch`) | S2 | `L1` | 全有或全无事务回滚（CoW/持久共享/撤销日志）与深结构相等 | `DP-04/13` | `#11,#12` | RFC 6901/6902 + `json-patch-tests` + 原子回滚 |
+| [`#15`](../challenges/15-json-schema/SPEC.md) | JSON Schema 核心校验器 (`json-schema`) | S2 | `L1` | 自引用 `$ref` 循环图解引用与防环、布尔组合子、全量错误路径聚合 | `DP-03/04/13` | `#05,#11,#12,#14` | `JSON-Schema-Test-Suite` Draft 2020-12 核心集 |
+| [`#16`](../challenges/16-mustache/SPEC.md) | Mustache 逻辑无关模板 (`mustache`) | S2 | `L1` | 词法上下文栈查找、动态定界符切换、缩进保留递归局部模板 | `DP-03/04` | `#02,#04,#11,#12` | 官方 `mustache/spec` 全套 JSON 向量 |
+| [`#17`](../challenges/17-xml-stream/SPEC.md) | 流式 XML 1.0 拉取解析 (`xml-stream`) | S2 | `L1` | StAX 拉取事件流、混合内容、`xmlns` 词法作用域栈、Billion-Laughs 防护与 C14N | `DP-02/03/06` | `#01,#02,#04,#05,#11,#12` | W3C/OASIS XML 1.0 核心集 + 50MB 常数 RSS + DTD 炸弹拒收 |
+| [`#18`](../challenges/18-grapheme-fmt/SPEC.md) | Unicode 字素簇与宽字符排版 (`grapheme-fmt`) | S2 | `L1` | UCD 区间二分查表状态机、UAX #29 扩展字素簇与东亚双宽排版对齐 | `DP-02` | `#02,#04,#12` | Unicode UAX #29 官方 `GraphemeBreakTest.txt` |
+| [`#19`](../challenges/19-errdiag/SPEC.md) | 源码跨度结构化诊断渲染 (`errdiag`) | S2 | `L1` | 字节偏移↔显示列几何投影、多行重叠跨度渲染与 SARIF/JSON 导出 | `DP-02/04` | `#02,#06,#11,#12,#18` | 多字节/Tab/EOF/重叠跨度黄金快照 + `NO_COLOR` |
+| [`#20`](../challenges/20-structlog/SPEC.md) | 结构化日志与时钟/UUIDv7 (`structlog`) | S2 | `L2` | 可注入宿主时钟/CSPRNG 抽象、RFC 9562 UUIDv7 位打包、多目标轮转 | `DP-05/07` | `#03`–`#05,#11`–`#13` | RFC 9562 App. A.6 + 虚拟时钟注入 + 轮转校验 |
 | `#21` | RFC 4648 二进制编码与转储 (`bincodec`) | S3 | `L1` | 原始字节切片、跨 5/6/8-bit 位移掩码与规范尾位零严格校验 | `DP-02/05` | `#01,#04,#12` | RFC 4648 §10 向量 + `0x00–0xFF` + 非规范拒收 |
 | `#22` | 流式 CRC-32 与 Adler-32 (`checksum`) | S3 | `L1` | 32 位无符号模运算、256 项伽罗瓦查表优化与增量三段式累加器 | `DP-05/06` | `#04,#12,#21` | IEEE `0xCBF43926` / CRC-32C / RFC 1950 Adler-32 |
 | `#23` | SHA-256 / HMAC / HKDF (`sha-hmac`) | S3 | `L1` | 密码学循环右移、512-bit 长度填充、32 位回绕压缩与常数时间比对 | `DP-05/06` | `#04,#12,#21` | NIST FIPS 180-4 + RFC 4231 + RFC 5869 向量 |
@@ -150,7 +150,7 @@
 ```mermaid
 flowchart TD
     S1["Stage 1 (#01-#10): coreio / utf8x / ringbuf / mapx / sortx / pathurl / csvx / numx / tapx"]
-    S2["Stage 2 (#11-#20): JSON / CLI / TOML / Patch / Schema / XML-Stream / Width / Diag / Log"]
+    S2["Stage 2 (#11-#20): jsonx / clispec / tomlx / jsonpatch / jsonschema / mustachex / xmlx / unicodex / diagx / logx"]
     S3["Stage 3 (#21-#30): Base / CRC / SHA-HKDF / CBOR / Tar / BitPack-LEB128 / Deflate / PNG / BigInt / AEAD"]
     S4["Stage 4 (#31-#40): Glob / NFA-Regex / CommonMark / JSONPath / Diff / TZif / Pretty / SCC / PEG / Aho"]
     S5["Stage 5 (#41-#50): Walk / Merkle / MiniBuild / Shell / ProcSup / Backup / WAL-KV / TAP-Bench / FastCDC / JSON-RPC"]

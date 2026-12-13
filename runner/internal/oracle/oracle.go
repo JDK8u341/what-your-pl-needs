@@ -18,6 +18,9 @@ type Actual struct {
 	Stderr   []byte
 	ExitCode int
 	WorkDir  string // Set for fs-sandbox cases so custom oracles can inspect files.
+	// Invoke optionally re-invokes the target binary inside the same sandbox/env
+	// for black-box round-trip verification (e.g. encode->decode, diff->apply).
+	Invoke func(argv []string, stdin []byte) (Actual, error)
 }
 
 // Result is the deterministic outcome of an Oracle check.

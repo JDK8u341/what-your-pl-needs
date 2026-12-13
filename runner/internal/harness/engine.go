@@ -478,11 +478,38 @@ func (r *Runner) runSingleCase(
 		cr.Message = fmt.Sprintf("stdout stream verification failed: %v", procRes.StdoutErr)
 		actualBytes = procRes.Stdout
 	case tc.Oracle != nil:
+		invokeFn := func(subArgv []string, subStdin []byte) (oracle.Actual, error) {
+			fullArgv := make([]string, 0, len(baseCmd)+len(subArgv))
+			fullArgv = append(fullArgv, baseCmd...)
+			fullArgv = append(fullArgv, subArgv...)
+			subRes := RunProcess(ctx, ProcessSpec{
+				Argv:           fullArgv,
+				CommandBaseDir: r.Config.ResolvedWorkDir(),
+				WorkDir:        workDir,
+				Env:            env,
+				UnsetEnv:       tc.UnsetEnv,
+				Stdin:          subStdin,
+				Timeout:        timeout,
+			})
+			if subRes.StartErr != nil {
+				return oracle.Actual{}, subRes.StartErr
+			}
+			if subRes.TimedOut {
+				return oracle.Actual{}, fmt.Errorf("round-trip invocation timed out after %s", timeout)
+			}
+			return oracle.Actual{
+				Stdout:   subRes.Stdout,
+				Stderr:   subRes.Stderr,
+				ExitCode: subRes.ExitCode,
+				WorkDir:  workDir,
+			}, nil
+		}
 		oRes := tc.Oracle.Verify(oracle.Actual{
 			Stdout:   procRes.Stdout,
 			Stderr:   procRes.Stderr,
 			ExitCode: procRes.ExitCode,
 			WorkDir:  workDir,
+			Invoke:   invokeFn,
 		})
 		cr.Passed = oRes.Passed
 		cr.Message = oRes.Message

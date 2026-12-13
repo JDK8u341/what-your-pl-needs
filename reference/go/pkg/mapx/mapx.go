@@ -3,7 +3,7 @@ package mapx
 import "github.com/JDK8u341/what-your-pl-needs/reference/go/pkg/coreio"
 
 const (
-	initCap     = 16
+	minCap      = 4
 	fnvOffset64 = uint64(0xcbf29ce484222325)
 	fnvPrime64  = uint64(0x100000001b3)
 )
@@ -38,21 +38,27 @@ func HashString64(s string) uint64 {
 	return h
 }
 
+func equalString(a, b string) bool {
+	return a == b
+}
+
 // Entry is a key-value pair returned by Map.Entries.
 type Entry[K any, V any] struct {
 	Key   K
 	Value V
 }
 
+// slot stores a single open-addressed entry.
+// hash == 0 marks an empty slot; real hashes of 0 are remapped to 1.
 type slot[K any, V any] struct {
-	occupied bool
-	hash     uint64
-	key      K
-	value    V
+	hash  uint64
+	key   K
+	value V
 }
 
 // Map is a clean-room open-addressing hash map using linear probing,
-// dynamic power-of-2 resizing at 0.70 load factor, and backward-shift deletion.
+// lazy power-of-2 allocation (minCap=4), dynamic resizing at 0.75 load factor,
+// and backward-shift deletion (no tombstones).
 type Map[K any, V any] struct {
 	slots  []slot[K, V]
 	length int
@@ -60,15 +66,21 @@ type Map[K any, V any] struct {
 	eqFn   func(K, K) bool
 }
 
-// New creates a Map with caller-provided hash and equality functions.
+// New creates a Map with caller-provided hash and equality functions (lazy allocation).
 func New[K any, V any](hashFn func(K) uint64, eqFn func(K, K) bool) *Map[K, V] {
-	return NewCap[K, V](initCap, hashFn, eqFn)
+	return &Map[K, V]{
+		hashFn: hashFn,
+		eqFn:   eqFn,
+	}
 }
 
 // NewCap creates a Map sized to hold at least hint entries before resizing.
 func NewCap[K any, V any](hint int, hashFn func(K) uint64, eqFn func(K, K) bool) *Map[K, V] {
-	capSize := initCap
-	target := (hint*10)/7 + 1
+	if hint <= 0 {
+		return New[K, V](hashFn, eqFn)
+	}
+	capSize := minCap
+	target := (hint*4)/3 + 1
 	for capSize < target {
 		capSize <<= 1
 	}
@@ -81,12 +93,12 @@ func NewCap[K any, V any](hint int, hashFn func(K) uint64, eqFn func(K, K) bool)
 
 // NewStringMap creates an open-addressing hash map keyed by string.
 func NewStringMap[V any]() *Map[string, V] {
-	return New[string, V](HashString64, func(a, b string) bool { return a == b })
+	return New[string, V](HashString64, equalString)
 }
 
 // NewStringMapCap creates a string-keyed Map pre-sized for hint entries.
 func NewStringMapCap[V any](hint int) *Map[string, V] {
-	return NewCap[string, V](hint, HashString64, func(a, b string) bool { return a == b })
+	return NewCap[string, V](hint, HashString64, equalString)
 }
 
 // NewBytesMap creates an open-addressing hash map keyed by []byte.
@@ -99,25 +111,37 @@ func (m *Map[K, V]) Len() int {
 	return m.length
 }
 
+func (m *Map[K, V]) hashKey(key K) uint64 {
+	h := m.hashFn(key)
+	if h == 0 {
+		return 1
+	}
+	return h
+}
+
 func (m *Map[K, V]) maybeGrow() {
-	if (m.length+1)*10 <= len(m.slots)*7 {
+	if len(m.slots) == 0 {
+		m.slots = make([]slot[K, V], minCap)
+		return
+	}
+	if (m.length+1)*4 <= len(m.slots)*3 {
 		return
 	}
 	m.resize(len(m.slots) * 2)
 }
 
 func (m *Map[K, V]) resize(newCap int) {
-	if newCap < initCap {
-		newCap = initCap
+	if newCap < minCap {
+		newCap = minCap
 	}
 	newSlots := make([]slot[K, V], newCap)
 	mask := uint64(newCap - 1)
 	for i := range m.slots {
-		if !m.slots[i].occupied {
+		if m.slots[i].hash == 0 {
 			continue
 		}
 		idx := m.slots[i].hash & mask
-		for newSlots[idx].occupied {
+		for newSlots[idx].hash != 0 {
 			idx = (idx + 1) & mask
 		}
 		newSlots[idx] = m.slots[i]
@@ -131,12 +155,12 @@ func (m *Map[K, V]) Get(key K) (V, bool) {
 	if m.length == 0 {
 		return zero, false
 	}
-	h := m.hashFn(key)
+	h := m.hashKey(key)
 	mask := uint64(len(m.slots) - 1)
 	idx := h & mask
 	for {
 		s := &m.slots[idx]
-		if !s.occupied {
+		if s.hash == 0 {
 			return zero, false
 		}
 		if s.hash == h && m.eqFn(s.key, key) {
@@ -155,13 +179,12 @@ func (m *Map[K, V]) Has(key K) bool {
 // Put inserts or replaces the value for key, returning the previous value if replaced.
 func (m *Map[K, V]) Put(key K, val V) (V, bool) {
 	m.maybeGrow()
-	h := m.hashFn(key)
+	h := m.hashKey(key)
 	mask := uint64(len(m.slots) - 1)
 	idx := h & mask
 	for {
 		s := &m.slots[idx]
-		if !s.occupied {
-			s.occupied = true
+		if s.hash == 0 {
 			s.hash = h
 			s.key = key
 			s.value = val
@@ -181,14 +204,13 @@ func (m *Map[K, V]) Put(key K, val V) (V, bool) {
 // Update atomically looks up key and sets its value to fn(currentValue, existed).
 func (m *Map[K, V]) Update(key K, fn func(cur V, exists bool) V) {
 	m.maybeGrow()
-	h := m.hashFn(key)
+	h := m.hashKey(key)
 	mask := uint64(len(m.slots) - 1)
 	idx := h & mask
 	for {
 		s := &m.slots[idx]
-		if !s.occupied {
+		if s.hash == 0 {
 			var zero V
-			s.occupied = true
 			s.hash = h
 			s.key = key
 			s.value = fn(zero, false)
@@ -209,12 +231,12 @@ func (m *Map[K, V]) Delete(key K) (V, bool) {
 	if m.length == 0 {
 		return zero, false
 	}
-	h := m.hashFn(key)
+	h := m.hashKey(key)
 	mask := uint64(len(m.slots) - 1)
 	idx := h & mask
 	for {
 		s := &m.slots[idx]
-		if !s.occupied {
+		if s.hash == 0 {
 			return zero, false
 		}
 		if s.hash == h && m.eqFn(s.key, key) {
@@ -230,7 +252,7 @@ func (m *Map[K, V]) deleteAt(idx, mask uint64) {
 	m.length--
 	cur := idx
 	next := (cur + 1) & mask
-	for m.slots[next].occupied {
+	for m.slots[next].hash != 0 {
 		ideal := m.slots[next].hash & mask
 		// Shift next backward into cur iff cur lies cyclically between ideal and next (inclusive of ideal).
 		if ((cur - ideal) & mask) < ((next - ideal) & mask) {
@@ -245,9 +267,12 @@ func (m *Map[K, V]) deleteAt(idx, mask uint64) {
 
 // Entries collects all stored key-value pairs into a slice.
 func (m *Map[K, V]) Entries() []Entry[K, V] {
+	if m.length == 0 {
+		return nil
+	}
 	out := make([]Entry[K, V], 0, m.length)
 	for i := range m.slots {
-		if m.slots[i].occupied {
+		if m.slots[i].hash != 0 {
 			out = append(out, Entry[K, V]{
 				Key:   m.slots[i].key,
 				Value: m.slots[i].value,
@@ -260,7 +285,7 @@ func (m *Map[K, V]) Entries() []Entry[K, V] {
 // ForEach visits every occupied entry in m.
 func (m *Map[K, V]) ForEach(fn func(key K, val V)) {
 	for i := range m.slots {
-		if m.slots[i].occupied {
+		if m.slots[i].hash != 0 {
 			fn(m.slots[i].key, m.slots[i].value)
 		}
 	}
@@ -283,12 +308,14 @@ func equalStringBytes(s string, b []byte) bool {
 func IncrementBytes(m *Map[string, uint64], key []byte) {
 	m.maybeGrow()
 	h := HashBytes64(key)
+	if h == 0 {
+		h = 1
+	}
 	mask := uint64(len(m.slots) - 1)
 	idx := h & mask
 	for {
 		s := &m.slots[idx]
-		if !s.occupied {
-			s.occupied = true
+		if s.hash == 0 {
 			s.hash = h
 			s.key = string(key)
 			s.value = 1

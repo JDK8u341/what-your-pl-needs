@@ -227,3 +227,118 @@ func TestStage1CLIsEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func TestStage2CLIsEndToEnd(t *testing.T) {
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+
+	// #11 jsoncodec
+	t.Run("11-jsoncodec", func(t *testing.T) {
+		bin := buildBin(t, binDir, "11-jsoncodec")
+		out, _, code := runBin(t, bin, []byte(`{"\uFB33":1,"😀":2,"b":-0.0}`), nil, "canonical")
+		want := "{\"b\":0,\"😀\":2,\"\uFB33\":1}\n"
+		if code != 0 || string(out) != want {
+			t.Fatalf("canonical: code=%d out=%q want=%q", code, out, want)
+		}
+	})
+
+	// #12 cli-spec
+	t.Run("12-cli-spec", func(t *testing.T) {
+		bin := buildBin(t, binDir, "12-cli-spec")
+		schemaPath := filepath.Join(workDir, "cli.json")
+		_ = os.WriteFile(schemaPath, []byte(`{"name":"demo","flags":[{"name":"count","short":"n","type":"int"}],"positionals":[{"name":"file","required":true}]}`), 0o644)
+		out, _, code := runBin(t, bin, nil, nil, "parse", "--schema", schemaPath, "--", "-n42", "in.txt")
+		if code != 0 || !strings.Contains(string(out), `"count":42`) || !strings.Contains(string(out), `"file":"in.txt"`) {
+			t.Fatalf("cli-spec: code=%d out=%q", code, out)
+		}
+	})
+
+	// #13 toml-cfg
+	t.Run("13-toml-cfg", func(t *testing.T) {
+		bin := buildBin(t, binDir, "13-toml-cfg")
+		out, _, code := runBin(t, bin, []byte("a = 1\nb = \"hi\"\n"), nil, "decode")
+		want := "{\"a\":{\"type\":\"integer\",\"value\":\"1\"},\"b\":{\"type\":\"string\",\"value\":\"hi\"}}\n"
+		if code != 0 || string(out) != want {
+			t.Fatalf("toml decode: code=%d out=%q want=%q", code, out, want)
+		}
+	})
+
+	// #14 json-patch
+	t.Run("14-json-patch", func(t *testing.T) {
+		bin := buildBin(t, binDir, "14-json-patch")
+		docPath := filepath.Join(workDir, "doc.json")
+		patchPath := filepath.Join(workDir, "patch.json")
+		orig := `{"a":1}`
+		_ = os.WriteFile(docPath, []byte(orig), 0o644)
+		_ = os.WriteFile(patchPath, []byte(`[{"op":"replace","path":"/a","value":2},{"op":"test","path":"/a","value":999}]`), 0o644)
+		out, errOut, code := runBin(t, bin, nil, nil, "apply", "--patch", patchPath, "--in-place", docPath)
+		after, _ := os.ReadFile(docPath)
+		if code != 1 || len(out) != 0 || len(errOut) == 0 || string(after) != orig {
+			t.Fatalf("atomic rollback failed: code=%d out=%q after=%q", code, out, string(after))
+		}
+	})
+
+	// #15 json-schema
+	t.Run("15-json-schema", func(t *testing.T) {
+		bin := buildBin(t, binDir, "15-json-schema")
+		schemaPath := filepath.Join(workDir, "schema.json")
+		_ = os.WriteFile(schemaPath, []byte(`{"type":"object","required":["x"],"properties":{"x":{"type":"integer","minimum":1}}}`), 0o644)
+		out, _, code := runBin(t, bin, []byte(`{"x":2.0}`), nil, "--schema", schemaPath)
+		if code != 0 || !strings.Contains(string(out), `"valid":true`) {
+			t.Fatalf("json-schema valid: code=%d out=%q", code, out)
+		}
+	})
+
+	// #16 mustache
+	t.Run("16-mustache", func(t *testing.T) {
+		bin := buildBin(t, binDir, "16-mustache")
+		tmplPath := filepath.Join(workDir, "t.mustache")
+		dataPath := filepath.Join(workDir, "d.json")
+		_ = os.WriteFile(tmplPath, []byte("Hi {{name}}!"), 0o644)
+		_ = os.WriteFile(dataPath, []byte(`{"name":"<PL>"}`), 0o644)
+		out, _, code := runBin(t, bin, nil, nil, "--template", tmplPath, "--data", dataPath)
+		if code != 0 || string(out) != "Hi &lt;PL&gt;!" {
+			t.Fatalf("mustache: code=%d out=%q", code, out)
+		}
+	})
+
+	// #17 xml-stream
+	t.Run("17-xml-stream", func(t *testing.T) {
+		bin := buildBin(t, binDir, "17-xml-stream")
+		out, _, code := runBin(t, bin, []byte(`<root xmlns="urn:x"><a/></root>`), nil, "validate")
+		if code != 0 || string(out) != "elements=2 max_depth=2 namespaces=1\n" {
+			t.Fatalf("xml validate: code=%d out=%q", code, out)
+		}
+	})
+
+	// #18 grapheme-fmt
+	t.Run("18-grapheme-fmt", func(t *testing.T) {
+		bin := buildBin(t, binDir, "18-grapheme-fmt")
+		out, _, code := runBin(t, bin, []byte("中文👨‍👩‍👧‍👦\n"), nil, "width")
+		if code != 0 || string(out) != "6\t3\t9\t31\n" {
+			t.Fatalf("grapheme width: code=%d out=%q", code, out)
+		}
+	})
+
+	// #19 errdiag
+	t.Run("19-errdiag", func(t *testing.T) {
+		bin := buildBin(t, binDir, "19-errdiag")
+		srcPath := filepath.Join(workDir, "ex.ml")
+		diagPath := filepath.Join(workDir, "diag.json")
+		_ = os.WriteFile(srcPath, []byte("\tlet 变量 = \"hi\""), 0o644)
+		_ = os.WriteFile(diagPath, []byte(`{"file":"ex.ml","diagnostics":[{"severity":"error","code":"E1","message":"bad","spans":[{"start":14,"end":18,"label":"here","primary":true}]}]}`), 0o644)
+		out, _, code := runBin(t, bin, nil, nil, "--source", srcPath, "--diag", diagPath, "--color", "never")
+		if code != 0 || !strings.Contains(string(out), "               ^^^^ here\n") {
+			t.Fatalf("errdiag: code=%d out=%q", code, out)
+		}
+	})
+
+	// #20 structlog
+	t.Run("20-structlog", func(t *testing.T) {
+		bin := buildBin(t, binDir, "20-structlog")
+		out, _, code := runBin(t, bin, nil, nil, "uuidv7", "--now-ms", "1645557742000", "--rand-hex", "0cc318c4dc0c0c07398f")
+		if code != 0 || string(out) != "017f22e2-79b0-7cc3-98c4-dc0c0c07398f\n" {
+			t.Fatalf("uuidv7: code=%d out=%q", code, out)
+		}
+	})
+}
