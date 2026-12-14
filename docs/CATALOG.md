@@ -8,8 +8,8 @@
 ## 1. 阅读与使用指南
 
 - **实现进度说明**：
-  - **Stage 1 + Stage 2（`#01–#20`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现（`coreio..tapx` + `jsonx..logx`，`Passed = 20/20, Progress = 20`）均已落地，表中题号可直接跳转至对应 `SPEC.md`。
-  - **Stage 3–10（`#21–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
+  - **Stages 1–3（`#01–#30`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现（`coreio..tapx` + `jsonx..logx` + `binx..aeadx`，`Passed = 30/30, Progress = 30`）均已落地，表中题号可直接跳转至对应 `SPEC.md`。
+  - **Stages 4–10（`#31–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
 - **单调性与无环保证**：全表 100 题满足严格单调宿主层（`L0 → L6`）、零逆向/自环依赖（`dep < id`）、零同质换皮重复、以及 100% 自动化无肉眼黑盒预言机。
 
 ---
@@ -55,16 +55,16 @@
 | [`#18`](../challenges/18-grapheme-fmt/SPEC.md) | Unicode 字素簇与宽字符排版 (`grapheme-fmt`) | S2 | `L1` | UCD 区间二分查表状态机、UAX #29 扩展字素簇与东亚双宽排版对齐 | `DP-02` | `#02,#04,#12` | Unicode UAX #29 官方 `GraphemeBreakTest.txt` |
 | [`#19`](../challenges/19-errdiag/SPEC.md) | 源码跨度结构化诊断渲染 (`errdiag`) | S2 | `L1` | 字节偏移↔显示列几何投影、多行重叠跨度渲染与 SARIF/JSON 导出 | `DP-02/04` | `#02,#06,#11,#12,#18` | 多字节/Tab/EOF/重叠跨度黄金快照 + `NO_COLOR` |
 | [`#20`](../challenges/20-structlog/SPEC.md) | 结构化日志与时钟/UUIDv7 (`structlog`) | S2 | `L2` | 可注入宿主时钟/CSPRNG 抽象、RFC 9562 UUIDv7 位打包、多目标轮转 | `DP-05/07` | `#03`–`#05,#11`–`#13` | RFC 9562 App. A.6 + 虚拟时钟注入 + 轮转校验 |
-| `#21` | RFC 4648 二进制编码与转储 (`bincodec`) | S3 | `L1` | 原始字节切片、跨 5/6/8-bit 位移掩码与规范尾位零严格校验 | `DP-02/05` | `#01,#04,#12` | RFC 4648 §10 向量 + `0x00–0xFF` + 非规范拒收 |
-| `#22` | 流式 CRC-32 与 Adler-32 (`checksum`) | S3 | `L1` | 32 位无符号模运算、256 项伽罗瓦查表优化与增量三段式累加器 | `DP-05/06` | `#04,#12,#21` | IEEE `0xCBF43926` / CRC-32C / RFC 1950 Adler-32 |
-| `#23` | SHA-256 / HMAC / HKDF (`sha-hmac`) | S3 | `L1` | 密码学循环右移、512-bit 长度填充、32 位回绕压缩与常数时间比对 | `DP-05/06` | `#04,#12,#21` | NIST FIPS 180-4 + RFC 4231 + RFC 5869 向量 |
-| `#24` | RFC 8949 CBOR 二进制编解码 (`cbor-codec`) | S3 | `L1` | 二进制变长帧头、显式大端拆装、IEEE-754 float16/32/64 位级互转 | `DP-05/08` | `#09,#11,#12,#21` | RFC 8949 `cbor/test-vectors` + 畸形长度防越界 |
-| `#25` | POSIX USTAR 归档编解码 (`tar-arch`) | S3 | `L1` | 512 字节定长块记录布局、八进制头校验、归档 Zip-Slip 路径越狱防御 | `DP-02/05` | `#04,#07,#12,#21` | POSIX.1-1988 USTAR + 系统 `tar` 互操作 + Zip-Slip 拒收 |
-| `#26` | 位流、LEB128/Varint 与霍夫曼 (`bitpack-codec`) | S3 | `L1` | 非对齐 LSB/MSB 位流、u/s LEB128 & ZigZag（含 Wasm 超长拒收）、二叉最小堆与规范霍夫曼 | `DP-05/08/12` | `#04`–`#06,#12,#21` | Wasm/DWARF LEB128 + ZigZag + RFC 1951 §3.2.2 表 |
-| `#27` | DEFLATE / Gzip / Zlib 引擎 (`gzip-deflate`) | S3 | `L1` | 32KB LZ77 滑动窗口哈希链、重叠回指拷贝、动态霍夫曼与多成员流 | `DP-05/06/12` | `#04,#12,#21,#22,#26` | RFC 1951/1952/1950 + 系统 `gzip`/`zlib` 互操作 + 解压炸弹拦截 |
-| `#28` | W3C PNG 图像解码与编码器 (`png-codec`) | S3 | `L1` | 稠密二维像素缓冲、1/2/4/16-bit 打包像素、Paeth 滤镜与 Adam7 交错 | `DP-05/12` | `#12,#21`–`#23,#27` | W3C PNG + `PngSuite` 全集校验 |
-| `#29` | 多字长 BigInt 与模幂引擎 (`bigint-mod`) | S3 | `L1` | 净室多 Limb 大整数（Knuth 除法/Karatsuba/欧几里得 GCD/模幂）与有理数 | `DP-05/14` | `#09,#12,#21` | 4096-bit 算术与模幂向量（君子协定：自研算术/GCD/模幂） |
-| `#30` | ChaCha20-Poly1305 AEAD (`aead-box`) | S3 | `L2` | $2^{130}-5$ 素域模运算、ARX 流密码与先验认证加密（Fail-Closed） | `DP-05/14` | `#12,#21,#23,#29` | RFC 8439 + Wycheproof + 1-bit 篡改全拒绝 |
+| [`#21`](../challenges/21-bincodec/SPEC.md) | RFC 4648 二进制编码与转储 (`bincodec`) | S3 | `L1` | 原始字节切片、跨 5/6/8-bit 位移掩码与规范尾位零严格校验 | `DP-02/05` | `#01,#04,#12` | RFC 4648 §10 向量 + `0x00–0xFF` + 非规范拒收 |
+| [`#22`](../challenges/22-checksum/SPEC.md) | 流式 CRC-32 与 Adler-32 (`checksum`) | S3 | `L1` | 32 位无符号模运算、256 项伽罗瓦查表优化与增量三段式累加器 | `DP-05/06` | `#04,#12,#21` | IEEE `0xCBF43926` / CRC-32C / RFC 1950 Adler-32 |
+| [`#23`](../challenges/23-sha-hmac/SPEC.md) | SHA-256 / HMAC / HKDF (`sha-hmac`) | S3 | `L1` | 密码学循环右移、512-bit 长度填充、32 位回绕压缩与常数时间比对 | `DP-05/06` | `#04,#12,#21` | NIST FIPS 180-4 + RFC 4231 + RFC 5869 向量 |
+| [`#24`](../challenges/24-cbor-codec/SPEC.md) | RFC 8949 CBOR 二进制编解码 (`cbor-codec`) | S3 | `L1` | 二进制变长帧头、显式大端拆装、IEEE-754 float16/32/64 位级互转 | `DP-05/08` | `#09,#11,#12,#21` | RFC 8949 `cbor/test-vectors` + 畸形长度防越界 |
+| [`#25`](../challenges/25-tar-arch/SPEC.md) | POSIX USTAR 归档编解码 (`tar-arch`) | S3 | `L1` | 512 字节定长块记录布局、八进制头校验、归档 Zip-Slip 路径越狱防御 | `DP-02/05` | `#04,#07,#12,#21` | POSIX.1-1988 USTAR + 系统 `tar` 互操作 + Zip-Slip 拒收 |
+| [`#26`](../challenges/26-bitpack-codec/SPEC.md) | 位流、LEB128/Varint 与霍夫曼 (`bitpack-codec`) | S3 | `L1` | 非对齐 LSB/MSB 位流、u/s LEB128 & ZigZag（含 Wasm 超长拒收）、二叉最小堆与规范霍夫曼 | `DP-05/08/12` | `#04`–`#06,#12,#21` | Wasm/DWARF LEB128 + ZigZag + RFC 1951 §3.2.2 表 |
+| [`#27`](../challenges/27-gzip-deflate/SPEC.md) | DEFLATE / Gzip / Zlib 引擎 (`gzip-deflate`) | S3 | `L1` | 32KB LZ77 滑动窗口哈希链、重叠回指拷贝、动态霍夫曼与多成员流 | `DP-05/06/12` | `#04,#12,#21,#22,#26` | RFC 1951/1952/1950 + 系统 `gzip`/`zlib` 互操作 + 解压炸弹拦截 |
+| [`#28`](../challenges/28-png-codec/SPEC.md) | W3C PNG 图像解码与编码器 (`png-codec`) | S3 | `L1` | 稠密二维像素缓冲、1/2/4/16-bit 打包像素、Paeth 滤镜与 Adam7 交错 | `DP-05/12` | `#12,#21`–`#23,#27` | W3C PNG + `PngSuite` 全集校验 |
+| [`#29`](../challenges/29-bigint-mod/SPEC.md) | 多字长 BigInt 与模幂引擎 (`bigint-mod`) | S3 | `L1` | 净室多 Limb 大整数（Knuth 除法/Karatsuba/欧几里得 GCD/模幂）与有理数 | `DP-05/14` | `#09,#12,#21` | 4096-bit 算术与模幂向量（君子协定：自研算术/GCD/模幂） |
+| [`#30`](../challenges/30-aead-box/SPEC.md) | ChaCha20-Poly1305 AEAD (`aead-box`) | S3 | `L2` | $2^{130}-5$ 素域模运算、ARX 流密码与先验认证加密（Fail-Closed） | `DP-05/14` | `#12,#21,#23,#29` | RFC 8439 + Wycheproof + 1-bit 篡改全拒绝 |
 | `#31` | 线性 Glob 与 `.gitignore` (`glob-match`) | S4 | `L1` | 线性时间通配符匹配（消除 `*` 指数回溯）与有序 `!` 否定覆盖 | `DP-01` | `#02,#07,#12` | Git `gitignore` 向量 + `*a*a...b` 线性门限 |
 | `#32` | Thompson NFA 正则与 `grep` (`thompson-re`) | S4 | `L1` | 正则编译至 NFA/PikeVM 状态图、世代标记 $\epsilon$-闭包与子匹配捕获 | `DP-01/03/13` | `#01,#02,#04,#12,#19` | POSIX/RE2 向量 + Russ Cox `a?^30 a^30` 门限 |
 | `#33` | CommonMark Markdown 编译器 (`commonmark`) | S4 | `L1` | 两阶段 AST 编译（块级树 + 行内定界符栈消解）与 HTML 转义渲染 | `DP-01/03` | `#02,#05,#07,#11,#12` | 官方 `commonmark-spec` (`spec.json` 650+ 黄金用例) |
@@ -151,7 +151,7 @@
 flowchart TD
     S1["Stage 1 (#01-#10): coreio / utf8x / ringbuf / mapx / sortx / pathurl / csvx / numx / tapx"]
     S2["Stage 2 (#11-#20): jsonx / clispec / tomlx / jsonpatch / jsonschema / mustachex / xmlx / unicodex / diagx / logx"]
-    S3["Stage 3 (#21-#30): Base / CRC / SHA-HKDF / CBOR / Tar / BitPack-LEB128 / Deflate / PNG / BigInt / AEAD"]
+    S3["Stage 3 (#21-#30): binx / crcx / cryptox / cborx / tarx / bitpackx / deflatex / pngx / bigintx / aeadx"]
     S4["Stage 4 (#31-#40): Glob / NFA-Regex / CommonMark / JSONPath / Diff / TZif / Pretty / SCC / PEG / Aho"]
     S5["Stage 5 (#41-#50): Walk / Merkle / MiniBuild / Shell / ProcSup / Backup / WAL-KV / TAP-Bench / FastCDC / JSON-RPC"]
     S6["Stage 6 (#51-#60): DNS / HTTP1 / RESP / WebSocket / Proxy / RUDP / X25519-Noise / MQTT / BitTorrent"]

@@ -6,11 +6,6 @@ import (
 )
 
 func TestStage2SuitesStructuralIntegrity(t *testing.T) {
-	all := DefaultRegistry().All()
-	if len(all) != 20 {
-		t.Fatalf("DefaultRegistry has %d suites, want 20 (#01-#20)", len(all))
-	}
-
 	stage2, err := DefaultRegistry().Select("11-20")
 	if err != nil || len(stage2) != 10 {
 		t.Fatalf("Select(11-20) = (%d, %v), want 10", len(stage2), err)
