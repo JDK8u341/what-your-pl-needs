@@ -8,8 +8,8 @@
 ## 1. 阅读与使用指南
 
 - **实现进度说明**：
-  - **Stages 1–3（`#01–#30`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现（`coreio..tapx` + `jsonx..logx` + `binx..aeadx`，`Passed = 30/30, Progress = 30`）均已落地，表中题号可直接跳转至对应 `SPEC.md`。
-  - **Stages 4–10（`#31–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
+  - **Stages 1–4（`#01–#40`）**：逐题精确规格书（含范式无关伪代码）、`wypn` 自动化测试套件与净室 Go 参考实现（`coreio..tapx` + `jsonx..logx` + `binx..aeadx` + `globx..triex`，`Passed = 40/40, Progress = 40`）均已落地，表中题号可直接跳转至对应 `SPEC.md`。
+  - **Stages 5–10（`#41–#100`）**：选型、依赖图、宿主原语层、设计压力与权威黑盒预言机已全线定稿，按阶段逐步落地精确 `SPEC.md`、测试套件与参考实现。
 - **单调性与无环保证**：全表 100 题满足严格单调宿主层（`L0 → L6`）、零逆向/自环依赖（`dep < id`）、零同质换皮重复、以及 100% 自动化无肉眼黑盒预言机。
 
 ---
@@ -65,16 +65,16 @@
 | [`#28`](../challenges/28-png-codec/SPEC.md) | W3C PNG 图像解码与编码器 (`png-codec`) | S3 | `L1` | 稠密二维像素缓冲、1/2/4/16-bit 打包像素、Paeth 滤镜与 Adam7 交错 | `DP-05/12` | `#12,#21`–`#23,#27` | W3C PNG + `PngSuite` 全集校验 |
 | [`#29`](../challenges/29-bigint-mod/SPEC.md) | 多字长 BigInt 与模幂引擎 (`bigint-mod`) | S3 | `L1` | 净室多 Limb 大整数（Knuth 除法/Karatsuba/欧几里得 GCD/模幂）与有理数 | `DP-05/14` | `#09,#12,#21` | 4096-bit 算术与模幂向量（君子协定：自研算术/GCD/模幂） |
 | [`#30`](../challenges/30-aead-box/SPEC.md) | ChaCha20-Poly1305 AEAD (`aead-box`) | S3 | `L2` | $2^{130}-5$ 素域模运算、ARX 流密码与先验认证加密（Fail-Closed） | `DP-05/14` | `#12,#21,#23,#29` | RFC 8439 + Wycheproof + 1-bit 篡改全拒绝 |
-| `#31` | 线性 Glob 与 `.gitignore` (`glob-match`) | S4 | `L1` | 线性时间通配符匹配（消除 `*` 指数回溯）与有序 `!` 否定覆盖 | `DP-01` | `#02,#07,#12` | Git `gitignore` 向量 + `*a*a...b` 线性门限 |
-| `#32` | Thompson NFA 正则与 `grep` (`thompson-re`) | S4 | `L1` | 正则编译至 NFA/PikeVM 状态图、世代标记 $\epsilon$-闭包与子匹配捕获 | `DP-01/03/13` | `#01,#02,#04,#12,#19` | POSIX/RE2 向量 + Russ Cox `a?^30 a^30` 门限 |
-| `#33` | CommonMark Markdown 编译器 (`commonmark`) | S4 | `L1` | 两阶段 AST 编译（块级树 + 行内定界符栈消解）与 HTML 转义渲染 | `DP-01/03` | `#02,#05,#07,#11,#12` | 官方 `commonmark-spec` (`spec.json` 650+ 黄金用例) |
-| `#34` | RFC 9535 JSONPath 求值器 (`jsonpath-eval`) | S4 | `L1` | Pratt 优先级爬升表达式解析、树遍历解释器与三值类型过滤 | `DP-03/04/14` | `#11,#12,#19,#32` | 官方 `jsonpath-compliance-test-suite` (`cts.json`) |
-| `#35` | Myers 文本差分与补丁引擎 (`myers-diff`) | S4 | `L1` | Myers $O(ND)$ 最短编辑图搜索与路径回溯、Unified Hunk 应用 | `DP-01/12` | `#02,#04,#05,#12` | 2 万行低差异压测 + 与标准 `diff`/`patch` 双向互操作 |
-| `#36` | 公历/TZif 时区与 Cron 求解 (`chrono-tz`) | S4 | `L2` | 64 位欧几里得历法数学、RFC 9636 TZif 二进制查表、跨 DST Cron 求解 | `DP-05/14` | `#12,#20,#24` | RFC 3339 + 真实 IANA TZif v2/v3 + 闰年/DST 向量 |
-| `#37` | Wadler-Lindig 最优断行器 (`doc-fmt`) | S4 | `L1` | 代数文档布局组合子 IR、线性时间有界前瞻断行与幂等数据格式化 | `DP-01/03` | `#11`–`#13,#18` | 深嵌套 `group` 线性时间门限 + JSON/TOML 幂等快照 |
-| `#38` | 依赖图与 Tarjan SCC 引擎 (`depgraph`) | S4 | `L1` | 非递归 Tarjan 强连通分量、字典序 Kahn 拓扑序、最小环见证与关键路径 | `DP-13` | `#05,#06,#11,#12` | 2 万深链防爆栈 + 多环/菱形有向图基准 |
-| `#39` | PEG 文法与 Packrat 元解析 (`peg-parse`) | S4 | `L1` | 文法即数据元解析、Packrat 记忆化 `(rule,pos)`、静态左递归检测与最远报错 | `DP-01/03/04/13` | `#05,#11,#12,#19,#38` | 指数回溯文法线性压测 + 左递归拒收 + 自描述文法 |
-| `#40` | Aho-Corasick 与模糊前缀树 (`aho-fuzzy`) | S4 | `L1` | 多模式 BFS 失配指针自动机、基数前缀树与有界 Damerau-Levenshtein 纠错 | `DP-01/12/13` | `#02,#04`–`#06,#12` | 5,000 模式单遍扫描 10MB 压测 + 模糊候选排序 |
+| [`#31`](../challenges/31-glob-match/SPEC.md) | 线性 Glob 与 `.gitignore` (`glob-match`) | S4 | `L1` | 线性时间通配符匹配（消除 `*` 指数回溯）与有序 `!` 否定覆盖 | `DP-01` | `#02,#07,#12` | Git `gitignore` 向量 + `*a*a...b` & `**/a/**/b` 线性门限 |
+| [`#32`](../challenges/32-thompson-re/SPEC.md) | Thompson NFA 正则与 `grep` (`thompson-re`) | S4 | `L1` | 正则编译至 NFA/PikeVM 状态图、世代标记 $\epsilon$-闭包与子匹配捕获 | `DP-01/03/13` | `#01,#02,#11,#12,#19` | POSIX/RE2 向量 + Russ Cox `a?^30 a^30` & `(a+)+b` 门限 |
+| [`#33`](../challenges/33-commonmark/SPEC.md) | CommonMark Markdown 编译器 (`commonmark`) | S4 | `L1` | 两阶段 AST 编译（块级树 + 行内定界符栈消解）与 HTML5 转义渲染 | `DP-01/03` | `#02,#05,#07,#11,#12` | CommonMark 0.31.2 核心黄金集 + 5k 定界符防二次退化门 |
+| [`#34`](../challenges/34-jsonpath-eval/SPEC.md) | RFC 9535 JSONPath 求值器 (`jsonpath-eval`) | S4 | `L1` | Pratt 优先级爬升表达式解析、树遍历解释器与三值类型过滤 | `DP-03/04/14` | `#02,#11,#12,#14,#19,#32` | RFC 9535 合规测试向量 + 静态三值类型拒收 + 精确十进制比对 |
+| [`#35`](../challenges/35-myers-diff/SPEC.md) | Myers 文本差分与补丁引擎 (`myers-diff`) | S4 | `L1` | Myers $O(ND)$ 最短编辑图搜索与路径回溯、原子 Unified Patch 应用 | `DP-01/04/12` | `#01,#02,#05,#12` | 2 万行低差异往返 + 冲突零脏写原子回滚校验 |
+| [`#36`](../challenges/36-chrono-tz/SPEC.md) | 公历/TZif 时区与 Cron 求解 (`chrono-tz`) | S4 | `L2` | Hinnant 64 位历法与 ISO 周、RFC 9636 TZif v2/v3 + POSIX TZ、跨 DST 跳跃 Cron | `DP-01/04/05` | `#11,#12,#20,#21,#24` | RFC 3339 + 离线 TZif v2/v3 夹具 + 30 分 DST 缺口/折叠 + `2096→2104` 跨世纪闰年 |
+| [`#37`](../challenges/37-doc-fmt/SPEC.md) | Wadler-Lindig 最优断行器 (`doc-fmt`) | S4 | `L1` | 代数文档布局组合子 IR、显式栈有界前瞻断行与幂等 JSON/TOML 格式化 | `DP-01/02/03` | `#11`–`#13,#18` | 500 层深嵌套 `Group` 线性时间门限 + CJK 宽字符 + JSON/TOML 幂等快照 |
+| [`#38`](../challenges/38-depgraph/SPEC.md) | 依赖图与 Tarjan SCC 引擎 (`depgraph`) | S4 | `L1` | 严格非递归显式栈 Tarjan SCC、最小堆字典序 Kahn、最小环见证与关键路径 | `DP-01/03/04` | `#05,#06,#11,#12,#26` | 2 万深链防爆栈 + 多 SCC/自环/等权关键路径字典序基准 |
+| [`#39`](../challenges/39-peg-parse/SPEC.md) | PEG 文法与 Packrat 元解析 (`peg-parse`) | S4 | `L1` | 文法即数据元解析、Packrat 记忆化 `(rule,pos)`、Tarjan 静态左递归检测与最远报错 | `DP-01/03/04` | `#02,#05,#06,#11,#12,#19,#38` | 61B 30 层指数回溯线性门限 + 直接/间接左递归拒收 + `#19` 诊断 |
+| [`#40`](../challenges/40-aho-fuzzy/SPEC.md) | Aho-Corasick 与模糊前缀树 (`aho-fuzzy`) | S4 | `L1` | 扁平池流式 Aho-Corasick 自动机、压缩基数树与 Unicode 标量有界 OSA 纠错 | `DP-01/02/12` | `#01,#02,#05,#06,#12` | 2,000 模式 2MB 单遍流式扫描 + 2 万词压缩基数树与 OSA 模糊排位 |
 | `#41` | 安全目录遍历与文件搜索 (`fswalk`) | S5 | `L1` | 目录树遍历、`(dev,ino)` / Win 文件 ID 符号链接环检测与层级 `.gitignore` | `DP-07/13` | `#06,#07,#12,#31,#32` | 符号链接自环/互环 + 200 层深目录 FD 上限 |
 | `#42` | 内容寻址目录 Merkle 快照 (`fs-snap`) | S5 | `L1` | 元数据快路径缓存 vs 全量 SHA-256 验证、内容哈希重命名推断与快照差分 | `DP-06/11` | `#05,#11,#12,#23,#41` | 同秒等长字节篡改检测 + 跨目录重命名精确识别 |
 | `#43` | DAG 增量构建任务运行器 (`minibuild`) | S5 | `L3` | 子进程派生、本地串行非密封 DAG 调度与输入+配方 SHA-256 缓存失效 | `DP-04/07/13/15` | `#03,#12,#13,#19,#23,#31,#38,#41,#42` | 增量跳过、命令变更重跑、环依赖拒收与非零中止 |
@@ -152,7 +152,7 @@ flowchart TD
     S1["Stage 1 (#01-#10): coreio / utf8x / ringbuf / mapx / sortx / pathurl / csvx / numx / tapx"]
     S2["Stage 2 (#11-#20): jsonx / clispec / tomlx / jsonpatch / jsonschema / mustachex / xmlx / unicodex / diagx / logx"]
     S3["Stage 3 (#21-#30): binx / crcx / cryptox / cborx / tarx / bitpackx / deflatex / pngx / bigintx / aeadx"]
-    S4["Stage 4 (#31-#40): Glob / NFA-Regex / CommonMark / JSONPath / Diff / TZif / Pretty / SCC / PEG / Aho"]
+    S4["Stage 4 (#31-#40): globx / regexx / mdownx / jpathx / diffx / chronox / prettyx / graphx / pegx / triex"]
     S5["Stage 5 (#41-#50): Walk / Merkle / MiniBuild / Shell / ProcSup / Backup / WAL-KV / TAP-Bench / FastCDC / JSON-RPC"]
     S6["Stage 6 (#51-#60): DNS / HTTP1 / RESP / WebSocket / Proxy / RUDP / X25519-Noise / MQTT / BitTorrent"]
     S7["Stage 7 (#61-#70): Crawler / Limit-CB / JobQ / Mini-Kafka / Supervise / SWIM / CRDT / Raft+Snap / Mini-Dynamo / 2PC"]
@@ -162,7 +162,7 @@ flowchart TD
 
     S1 --> S2 & S3 & S4
     S2 --> S4 & S5 & S6 & S10
-    S3 --> S5 & S6 & S8 & S9
+    S3 --> S4 & S5 & S6 & S8 & S9
     S4 --> S5 & S8 & S9 & S10
     S5 --> S6 & S7 & S8 & S9 & S10
     S6 --> S7 & S10

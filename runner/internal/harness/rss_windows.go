@@ -123,10 +123,8 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		argv = append([]string{exePath, "/c"}, argv...)
 	}
 
-	if spec.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
-		defer cancel()
+	if ctx.Err() != nil {
+		return ProcessResult{TimedOut: true}
 	}
 
 	stdinR, stdinW, err := createNonInheritablePipe()
@@ -256,7 +254,23 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		}()
 	}
 
-	// Start child execution now that job attachment is complete.
+	// Start child execution and timeout clock together now that CreateProcess & job attachment
+	// are complete, so OS/AV spawn latency does not starve spec.Timeout or skew res.Duration.
+	if ctx.Err() != nil {
+		if jobHandle != 0 {
+			_, _, _ = procTerminateJobObject.Call(uintptr(jobHandle), 1)
+		} else {
+			_ = syscall.TerminateProcess(pi.Process, 1)
+		}
+		_ = syscall.CloseHandle(pi.Thread)
+		closeFiles(stdinW, stdoutR, stderrR)
+		return ProcessResult{TimedOut: true}
+	}
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
+	}
 	start := time.Now()
 	r1, _, resumeErr := procResumeThread.Call(uintptr(pi.Thread))
 	_ = syscall.CloseHandle(pi.Thread)

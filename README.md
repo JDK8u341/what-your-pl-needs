@@ -48,11 +48,11 @@ what-your-pl-needs/
 │   ├── cmd/wypn/                 # CLI 入口（list / run / test / version）
 │   └── internal/                 # config / harness / oracle / report / suites
 ├── challenges/                   # 逐题精确规格书 SPEC.md（含 CLI 契约、伪代码、Gate 1/2 测试矩阵与复用声明）
-│   ├── 01-mininl/SPEC.md         # Stages 1–3 (#01–#30) 已就绪；Stages 4–10 按阶段陆续落地
+│   ├── 01-mininl/SPEC.md         # Stages 1–4 (#01–#40) 已就绪；Stages 5–10 按阶段陆续落地
 │   ├── ...
-│   └── 30-aead-box/SPEC.md
+│   └── 40-aho-fuzzy/SPEC.md
 └── reference/
-    └── go/                       # 净室 Go 参考实现（S1 coreio..tapx + S2 jsonx..logx + S3 binx..aeadx，附 wypn.toml）
+    └── go/                       # 净室 Go 参考实现（S1 coreio..tapx + S2 jsonx..logx + S3 binx..aeadx + S4 globx..triex，附 wypn.toml）
 ```
 
 ---
@@ -78,15 +78,15 @@ cd ..
 wypn list
 ```
 
-### 3. 在净室 Go 参考实现上运行 Stages 1–3（`#01–#30`，`Passed = 30/30, Progress = 30`）
+### 3. 在净室 Go 参考实现上运行 Stages 1–4（`#01–#40`，`Passed = 40/40, Progress = 40`）
 
 ```bash
-wypn run --config reference/go/wypn.toml --only 1-30 --report report.json
+wypn run --config reference/go/wypn.toml --only 1-40 --report report.json
 ```
 
 常用调试选项：
-- 仅跑单题或子集：`wypn test 1,17,27,30 --config reference/go/wypn.toml` 或 `wypn test 21-30 --config reference/go/wypn.toml`
-- 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-30 --skip-stress`
+- 仅跑单题或子集：`wypn test 1,17,30,32,40 --config reference/go/wypn.toml` 或 `wypn test 31-40 --config reference/go/wypn.toml`
+- 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-40 --skip-stress`
 - 失败自动复现包：任意用例失败时，`wypn` 自动在 `.wypn-repro/<id>-<case>/` 下保存可重放复现包，包含 `meta.json`（完整命令参数、退出码、资源指标、往返 `act.Invoke` 子调用轨迹及大流/大夹具截断说明）、`stdin.bin`（超 1 MiB 流式 `StdinGen` 输入保存前 64 KiB `stdin_sample.bin` + 总字节数与 SHA-256）、`sandbox/`（`fs-sandbox` 初始输入夹具快照）、`subcall_<k>_{stdin,stdout,stderr}`（二次调用失败日志）、`expected.txt`、`actual.txt` 与 `stderr.txt`。
 
 ---
@@ -128,7 +128,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 然后按顺序从 `#01` 推进，随时查看你的 `Passed`、`Progress` 与 15 类设计压力健康度：
 
 ```bash
-wypn run --config path/to/your-pl/wypn.toml --only 1-30 --report mylang-report.json
+wypn run --config path/to/your-pl/wypn.toml --only 1-40 --report mylang-report.json
 ```
 
 ---
@@ -140,7 +140,7 @@ wypn run --config path/to/your-pl/wypn.toml --only 1-30 --report mylang-report.j
 | **S1** | `#01–#10` | 引导、UTF-8 文本与核心 CLI 基座 | `L0 → L1` | `Progress = 10` 最小可用 CLI/文本语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`coreio..tapx`） |
 | **S2** | `#11–#20` | 结构化数据、流式 XML、诊断与时钟 | `L1 → L2` | `Progress = 20` 实用数据处理与配置语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`jsonx..logx`） |
 | **S3** | `#21–#30` | 二进制编解码、位打包、密码学、压缩与大数 | `L1–L2` | `Progress = 30` 二进制与密码编解码完备语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`binx..aeadx`） |
-| **S4** | `#31–#40` | 自动机、文法分析、差异算法、时区与图算法 | `L1–L2` | `Progress = 40` 开发者工具与前端编译器就绪 | 蓝图已定稿 |
+| **S4** | `#31–#40` | 自动机、文法分析、差异算法、时区与图算法 | `L1–L2` | `Progress = 40` 开发者工具与前端编译器就绪 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`globx..triex`） |
 | **S5** | `#41–#50` | OS 自动化、进程编排、WAL 持久化与本地 IPC | `L3` | `Progress = 50` 完整单机系统与构建语言 | 蓝图已定稿 |
 | **S6** | `#51–#60` | 网络编程与二进制/文本线协议栈 | `L4 → L5` | `Progress = 60` 生产级网络协议语言 | 蓝图已定稿 |
 | **S7** | `#61–#70` | 并发控制、弹性调度与 CP/AP 分布式一致性 | `L5` | `Progress = 70` 生产后端与分布式系统语言 | 蓝图已定稿 |
@@ -163,6 +163,9 @@ wypn run --config path/to/your-pl/wypn.toml --only 1-30 --report mylang-report.j
 - Stage 3 逐题精确规格书（`#21–#30`，`binx`..`aeadx`）：
   - [`#21 bincodec`](./challenges/21-bincodec/SPEC.md) · [`#22 checksum`](./challenges/22-checksum/SPEC.md) · [`#23 sha-hmac`](./challenges/23-sha-hmac/SPEC.md) · [`#24 cbor-codec`](./challenges/24-cbor-codec/SPEC.md) · [`#25 tar-arch`](./challenges/25-tar-arch/SPEC.md)
   - [`#26 bitpack-codec`](./challenges/26-bitpack-codec/SPEC.md) · [`#27 gzip-deflate`](./challenges/27-gzip-deflate/SPEC.md) · [`#28 png-codec`](./challenges/28-png-codec/SPEC.md) · [`#29 bigint-mod`](./challenges/29-bigint-mod/SPEC.md) · [`#30 aead-box`](./challenges/30-aead-box/SPEC.md)
+- Stage 4 逐题精确规格书（`#31–#40`，`globx`..`triex`）：
+  - [`#31 glob-match`](./challenges/31-glob-match/SPEC.md) · [`#32 thompson-re`](./challenges/32-thompson-re/SPEC.md) · [`#33 commonmark`](./challenges/33-commonmark/SPEC.md) · [`#34 jsonpath-eval`](./challenges/34-jsonpath-eval/SPEC.md) · [`#35 myers-diff`](./challenges/35-myers-diff/SPEC.md)
+  - [`#36 chrono-tz`](./challenges/36-chrono-tz/SPEC.md) · [`#37 doc-fmt`](./challenges/37-doc-fmt/SPEC.md) · [`#38 depgraph`](./challenges/38-depgraph/SPEC.md) · [`#39 peg-parse`](./challenges/39-peg-parse/SPEC.md) · [`#40 aho-fuzzy`](./challenges/40-aho-fuzzy/SPEC.md)
 
 ---
 

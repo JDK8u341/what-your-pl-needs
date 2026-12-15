@@ -552,3 +552,91 @@ func TestReviewIssueRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestStage4ACLIsEndToEnd(t *testing.T) {
+	binDir := t.TempDir()
+	workDir := t.TempDir()
+
+	// #31 glob-match
+	t.Run("31-glob-match", func(t *testing.T) {
+		bin := buildBin(t, binDir, "31-glob-match")
+		out, errOut, code := runBin(t, bin, []byte("a/b/foo.go\nfoo.go\nfoo.txt\n"), nil, "match", "--pattern", "**/*.go")
+		if code != 0 || len(errOut) != 0 || string(out) != "a/b/foo.go\nfoo.go\n" {
+			t.Fatalf("glob match: code=%d out=%q err=%q", code, out, errOut)
+		}
+		rules := filepath.Join(workDir, ".gitignore")
+		_ = os.WriteFile(rules, []byte("dir/\n!dir/keep.txt\n"), 0o644)
+		out, _, code = runBin(t, bin, []byte("dir/keep.txt\nother.txt\n"), nil, "gitignore", "--rules", rules)
+		if code != 0 || string(out) != "IGNORED\tdir/keep.txt\nKEPT\tother.txt\n" {
+			t.Fatalf("gitignore: code=%d out=%q", code, out)
+		}
+	})
+
+	// #32 thompson-re
+	t.Run("32-thompson-re", func(t *testing.T) {
+		bin := buildBin(t, binDir, "32-thompson-re")
+		out, _, code := runBin(t, bin, []byte("aba\n"), nil, "replace", "--pattern", "(a*)*", "--with", "X")
+		if code != 0 || string(out) != "XbX\n" {
+			t.Fatalf("replace (a*)*: code=%d out=%q", code, out)
+		}
+		out, errOut, code := runBin(t, bin, []byte("a\n"), nil, "match", "--pattern", "[z-a]")
+		if code != 2 || len(out) != 0 || !strings.Contains(string(errOut), "error[RE001]") {
+			t.Fatalf("invalid regex diag: code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	// #33 commonmark
+	t.Run("33-commonmark", func(t *testing.T) {
+		bin := buildBin(t, binDir, "33-commonmark")
+		out, _, code := runBin(t, bin, []byte("*foo [bar*](url)\n"), nil, "render")
+		if code != 0 || string(out) != "<p>*foo <a href=\"url\">bar*</a></p>\n" {
+			t.Fatalf("commonmark ex517: code=%d out=%q", code, out)
+		}
+	})
+
+	// #34 jsonpath-eval
+	t.Run("34-jsonpath-eval", func(t *testing.T) {
+		bin := buildBin(t, binDir, "34-jsonpath-eval")
+		out, _, code := runBin(t, bin, []byte(`[{"k":"AB-1"},{"k":"xx"}]`), nil, "query", "--path", `$[?match(@.k,"[A-Z]{2}-[0-9]+")].k`, "--normalized-paths")
+		if code != 0 || string(out) != "[\"$[0]['k']\"]\n" {
+			t.Fatalf("jsonpath norm: code=%d out=%q", code, out)
+		}
+		out, errOut, code := runBin(t, bin, []byte(`{}`), nil, "query", "--path", `$[?true]`)
+		if code != 1 || len(out) != 0 || !strings.Contains(string(errOut), "error[JP") {
+			t.Fatalf("jsonpath static type err: code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	// #35 myers-diff (including atomic conflict rollback and same-file --patch/--in-place guard)
+	t.Run("35-myers-diff", func(t *testing.T) {
+		bin := buildBin(t, binDir, "35-myers-diff")
+		dir := t.TempDir()
+		fA := filepath.Join(dir, "a.txt")
+		fB := filepath.Join(dir, "b.txt")
+		_ = os.WriteFile(fA, []byte("1\n2\n3\n"), 0o644)
+		_ = os.WriteFile(fB, []byte("1\nTWO\n3\n"), 0o644)
+
+		diffOut, errOut, code := runBin(t, bin, nil, nil, "diff", fA, fB)
+		if code != 1 || len(errOut) != 0 || !strings.Contains(string(diffOut), "-2\n+TWO\n") {
+			t.Fatalf("diff: code=%d out=%q err=%q", code, diffOut, errOut)
+		}
+		pFile := filepath.Join(dir, "p.diff")
+		_ = os.WriteFile(pFile, diffOut, 0o644)
+
+		// Same-file --patch / --in-place must reject without clobbering
+		_, errOut, code = runBin(t, bin, nil, nil, "patch", "--patch", pFile, "--in-place", pFile)
+		gotP, _ := os.ReadFile(pFile)
+		if code != 1 || len(errOut) == 0 || !bytes.Equal(gotP, diffOut) {
+			t.Fatalf("same-file patch clobbered: code=%d err=%q", code, errOut)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-diff-")
+
+		// Apply --in-place cleanly
+		_, errOut, code = runBin(t, bin, nil, nil, "patch", "--patch", pFile, "--in-place", fA)
+		gotA, _ := os.ReadFile(fA)
+		if code != 0 || len(errOut) != 0 || string(gotA) != "1\nTWO\n3\n" {
+			t.Fatalf("patch in-place: code=%d err=%q got=%q", code, errOut, gotA)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-diff-")
+	})
+}

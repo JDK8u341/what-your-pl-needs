@@ -27,10 +27,8 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		return ProcessResult{StartErr: err}
 	}
 
-	if spec.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
-		defer cancel()
+	if ctx.Err() != nil {
+		return ProcessResult{TimedOut: true}
 	}
 
 	cmd := exec.Command(exePath, spec.Argv[1:]...)
@@ -53,6 +51,11 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		return ProcessResult{StartErr: fmt.Errorf("stderr pipe: %w", err)}
 	}
 
+	if spec.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
+		defer cancel()
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		return ProcessResult{StartErr: fmt.Errorf("start %q: %w", exePath, err)}
