@@ -49,6 +49,58 @@ func readJSONFile(path string, hasFile bool) (*jsonx.Value, error) {
 	return jsonx.Parse(raw, jsonx.DefaultMaxDepth)
 }
 
+func parentDirOS(p string) string {
+	lastSep := -1
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' || p[i] == '\\' {
+			lastSep = i
+			break
+		}
+	}
+	if lastSep < 0 {
+		if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+			return p[:2] + "."
+		}
+		return "."
+	}
+	if lastSep == 0 {
+		return p[:1]
+	}
+	if lastSep == 2 && p[1] == ':' {
+		return p[:3]
+	}
+	return p[:lastSep]
+}
+
+func writeFileAtomic(targetPath string, data []byte) error {
+	dir := parentDirOS(targetPath)
+	tmp, err := os.CreateTemp(dir, ".wypn-patch-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+
+	written := 0
+	for written < len(data) {
+		n, werr := tmp.Write(data[written:])
+		written += n
+		if werr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return werr
+		}
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 func writeJSONStdout(v *jsonx.Value) {
 	out, err := jsonx.EncodeCompact(v)
 	if err != nil {
@@ -190,14 +242,9 @@ func cmdApply(args []string) {
 	out = append(out, '\n')
 
 	if inPlacePath != "" {
-		// Write only AFTER atomic patch succeeded completely!
-		tmpPath := inPlacePath + ".wypn-tmp"
-		if err := os.WriteFile(tmpPath, out, 0o644); err != nil {
-			runError("write temp file: " + err.Error())
-		}
-		if err := os.Rename(tmpPath, inPlacePath); err != nil {
-			_ = os.Remove(tmpPath)
-			runError("atomic rename: " + err.Error())
+		// Write to an exclusive same-directory temp file ONLY after atomic patch succeeded!
+		if err := writeFileAtomic(inPlacePath, out); err != nil {
+			runError("atomic in-place update: " + err.Error())
 		}
 		return
 	}

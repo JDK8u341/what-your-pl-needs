@@ -74,9 +74,13 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		stdinErrCh <- werr
 	}()
 
-	var stdoutBuf bytes.Buffer
-	stdoutErrCh := make(chan error, 1)
+	type stdoutResult struct {
+		data []byte
+		err  error
+	}
+	stdoutCh := make(chan stdoutResult, 1)
 	go func() {
+		var stdoutBuf bytes.Buffer
 		var rerr error
 		if spec.StdoutConsumer != nil {
 			rerr = spec.StdoutConsumer(stdoutPipe)
@@ -84,62 +88,61 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		} else {
 			_, rerr = io.Copy(&stdoutBuf, stdoutPipe)
 		}
-		stdoutErrCh <- rerr
+		stdoutCh <- stdoutResult{data: stdoutBuf.Bytes(), err: rerr}
 	}()
 
-	var stderrBuf bytes.Buffer
-	stderrDone := make(chan struct{})
+	stderrCh := make(chan []byte, 1)
 	go func() {
+		var stderrBuf bytes.Buffer
 		_, _ = io.Copy(&stderrBuf, stderrPipe)
-		close(stderrDone)
+		stderrCh <- stderrBuf.Bytes()
 	}()
 
-	waitCh := make(chan error, 1)
+	waitCh := make(chan waitOutcome, 1)
 	go func() {
 		// Drain pipes before Wait as required by os/exec.Cmd.StdoutPipe contract.
-		stdoutErr := <-stdoutErrCh
-		<-stderrDone
+		so := <-stdoutCh
+		se := <-stderrCh
 		closeStdin()
 		stdinErr := <-stdinErrCh
 		werr := cmd.Wait()
-		if werr == nil && stdoutErr != nil {
-			waitCh <- stdoutErrWrapper{err: stdoutErr, stdinErr: stdinErr}
-			return
+		waitCh <- waitOutcome{
+			waitErr:   werr,
+			stdout:    so.data,
+			stdoutErr: so.err,
+			stderr:    se,
+			stdinErr:  stdinErr,
 		}
-		waitCh <- waitOutcome{waitErr: werr, stdoutErr: stdoutErr, stdinErr: stdinErr}
 	}()
 
 	var res ProcessResult
 	var waitErr error
 	select {
-	case raw := <-waitCh:
+	case out := <-waitCh:
 		res.Duration = time.Since(start)
-		switch v := raw.(type) {
-		case stdoutErrWrapper:
-			res.StdoutErr = v.err
-			res.StdinWriteErr = v.stdinErr
-		case waitOutcome:
-			waitErr = v.waitErr
-			res.StdoutErr = v.stdoutErr
-			res.StdinWriteErr = v.stdinErr
-		}
+		waitErr = out.waitErr
+		res.Stdout = out.stdout
+		res.StdoutErr = out.stdoutErr
+		res.Stderr = out.stderr
+		res.StdinWriteErr = out.stdinErr
 	case <-ctx.Done():
 		res.TimedOut = true
-		res.Duration = time.Since(start)
 		if cmd.Process != nil {
 			// Kill the entire process group.
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 			_ = cmd.Process.Kill()
 		}
+		closeStdin()
 		select {
-		case raw := <-waitCh:
-			if v, ok := raw.(waitOutcome); ok {
-				waitErr = v.waitErr
-				res.StdoutErr = v.stdoutErr
-				res.StdinWriteErr = v.stdinErr
-			}
+		case out := <-waitCh:
+			waitErr = out.waitErr
+			res.Stdout = out.stdout
+			res.StdoutErr = out.stdoutErr
+			res.Stderr = out.stderr
+			res.StdinWriteErr = out.stdinErr
 		case <-time.After(2 * time.Second):
 		}
+		res.Duration = time.Since(start)
 	}
 
 	if waitErr != nil {
@@ -162,27 +165,13 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		}
 	}
 
-	res.Stdout = stdoutBuf.Bytes()
-	res.Stderr = stderrBuf.Bytes()
 	return res
 }
 
-type stdoutErrWrapper struct {
-	err      error
-	stdinErr error
-}
-
-func (s stdoutErrWrapper) Error() string { return s.err.Error() }
-
 type waitOutcome struct {
 	waitErr   error
+	stdout    []byte
 	stdoutErr error
+	stderr    []byte
 	stdinErr  error
-}
-
-func (w waitOutcome) Error() string {
-	if w.waitErr != nil {
-		return w.waitErr.Error()
-	}
-	return ""
 }

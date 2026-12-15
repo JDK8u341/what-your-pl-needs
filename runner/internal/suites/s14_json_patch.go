@@ -358,6 +358,28 @@ func buildCases14JSONPatch() []TestCase {
 			Oracle: oracle.ExitAndNonEmptyStderr{WantExit: 2},
 		},
 		TestCase{
+			Name:        "test_exponent_overflow_neq",
+			Category:    CategoryAdversarial,
+			Description: "RFC 6902 test op rejects 1 != 1e9223372036854775808 (huge exponent must not overflow to 0)",
+			Argv:        []string{"apply", "--patch", "patch.json"},
+			Stdin:       []byte(`1`),
+			Fixtures: []FixtureFile{
+				{RelPath: "patch.json", Content: []byte(`[{"op": "test", "path": "", "value": 1e9223372036854775808}]`)},
+			},
+			Oracle: oracle.ExitAndNonEmptyStderr{WantExit: 1, RequireEmptyStdout: true},
+		},
+		TestCase{
+			Name:        "test_exponent_overflow_eq",
+			Category:    CategoryAdversarial,
+			Description: "RFC 6902 test op accepts 1e9223372036854775808 == 10e9223372036854775807 (exact arbitrary-exponent equality)",
+			Argv:        []string{"apply", "--patch", "patch.json"},
+			Stdin:       []byte(`1e9223372036854775808`),
+			Fixtures: []FixtureFile{
+				{RelPath: "patch.json", Content: []byte(`[{"op": "test", "path": "", "value": 10e9223372036854775807}]`)},
+			},
+			Oracle: oracle.CanonicalJSON{ExpectedJSON: `1e9223372036854775808`, WantExit: 0},
+		},
+		TestCase{
 			Name:        "stress_atomic_20k_rollback",
 			Category:    CategoryStress,
 			Description: "20,000-node document + 50-op patch failing at op #49 leaves --in-place file untouched",

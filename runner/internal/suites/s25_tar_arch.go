@@ -476,6 +476,94 @@ func buildCases25TarArch() []TestCase {
 			Argv:        []string{"bogus"},
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 2},
 		},
+		TestCase{
+			Name:        "corrupt_stdin_extract_atomic",
+			Category:    CategoryAdversarial,
+			Description: "Truncated 2nd-entry archive via stdin fails pre-validation and leaves --dest uncreated/untouched",
+			Argv:        []string{"extract", "--dest", "out", "-"},
+			Stdin: func() []byte {
+				var b bytes.Buffer
+				h1 := makeRawUSTARHeader("first.txt", '0', "", 11, 0o644, 0)
+				b.Write(h1[:])
+				b.WriteString("hello world")
+				b.Write(make([]byte, 512-11))
+				h2 := makeRawUSTARHeader("second.txt", '0', "", 5, 0o644, 0)
+				b.Write(h2[:200]) // truncated mid-header #2
+				return b.Bytes()
+			}(),
+			Sandbox: true,
+			Oracle: oracle.AllOf{
+				Oracles: []oracle.Oracle{
+					oracle.ExitAndNonEmptyStderr{WantExit: 1},
+					oracle.CustomFunc{
+						Label: "StdinExtractDestUntouched",
+						Fn: func(act oracle.Actual) oracle.Result {
+							destPath := filepath.Join(act.WorkDir, "out")
+							if _, err := os.Stat(destPath); err == nil {
+								return oracle.Result{Passed: false, Message: "extract from truncated stdin created --dest before completing full pre-validation"}
+							}
+							return oracle.Result{Passed: true, Message: "ok"}
+						},
+					},
+				},
+			},
+		},
+		TestCase{
+			Name:        "create_missing_preserves_existing",
+			Category:    CategoryAdversarial,
+			Description: "create failing on missing input exits 1 and preserves pre-existing --output archive bytes",
+			Argv:        []string{"create", "--output", "old.tar", "nonexistent.txt"},
+			Fixtures: []FixtureFile{
+				{RelPath: "old.tar", Content: []byte("SENTINEL-OLD-TAR-BYTES-DO-NOT-DELETE")},
+			},
+			Oracle: oracle.AllOf{
+				Oracles: []oracle.Oracle{
+					oracle.ExitAndNonEmptyStderr{WantExit: 1},
+					oracle.CustomFunc{
+						Label: "OldTarPreserved",
+						Fn: func(act oracle.Actual) oracle.Result {
+							got, err := os.ReadFile(filepath.Join(act.WorkDir, "old.tar"))
+							if err != nil {
+								return oracle.Result{Passed: false, Message: fmt.Sprintf("old.tar missing or unreadable after failed create: %v", err)}
+							}
+							want := []byte("SENTINEL-OLD-TAR-BYTES-DO-NOT-DELETE")
+							if !bytes.Equal(got, want) {
+								return oracle.Result{Passed: false, Message: fmt.Sprintf("old.tar modified on failed create: got %q", string(got))}
+							}
+							return oracle.Result{Passed: true, Message: "ok"}
+						},
+					},
+				},
+			},
+		},
+		TestCase{
+			Name:        "create_rejects_same_output_input",
+			Category:    CategoryAdversarial,
+			Description: "create --output f f rejects same-file input/output with exit 1 without truncating f",
+			Argv:        []string{"create", "--output", "same.dat", "same.dat"},
+			Fixtures: []FixtureFile{
+				{RelPath: "same.dat", Content: []byte("ORIGINAL-FILE-BYTES-MUST-SURVIVE")},
+			},
+			Oracle: oracle.AllOf{
+				Oracles: []oracle.Oracle{
+					oracle.ExitAndNonEmptyStderr{WantExit: 1},
+					oracle.CustomFunc{
+						Label: "SameFileNotTruncated",
+						Fn: func(act oracle.Actual) oracle.Result {
+							got, err := os.ReadFile(filepath.Join(act.WorkDir, "same.dat"))
+							if err != nil {
+								return oracle.Result{Passed: false, Message: fmt.Sprintf("same.dat missing after rejected create: %v", err)}
+							}
+							want := []byte("ORIGINAL-FILE-BYTES-MUST-SURVIVE")
+							if !bytes.Equal(got, want) {
+								return oracle.Result{Passed: false, Message: fmt.Sprintf("same.dat truncated/corrupted: got %q", string(got))}
+							}
+							return oracle.Result{Passed: true, Message: "ok"}
+						},
+					},
+				},
+			},
+		},
 		// Gate 2 Stress 1a: 16 MiB streaming verify in O(1) RAM.
 		TestCase{
 			Name:        "stress_stream_16mb_verify",

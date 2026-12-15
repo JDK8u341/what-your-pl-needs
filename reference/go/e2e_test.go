@@ -342,3 +342,213 @@ func TestStage2CLIsEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+func assertNoTmpPrefix(t *testing.T, dir, prefix string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", dir, err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), prefix) {
+			t.Fatalf("unexpected leftover temp file %q in %s", e.Name(), dir)
+		}
+	}
+}
+
+func rewriteUSTARNameAndChecksum(hdr []byte, newName string) {
+	for i := 0; i < 100; i++ {
+		hdr[i] = 0
+	}
+	copy(hdr[:100], newName)
+	for i := 148; i < 156; i++ {
+		hdr[i] = ' '
+	}
+	var sum uint32
+	for _, b := range hdr[:512] {
+		sum += uint32(b)
+	}
+	copy(hdr[148:156], fmt.Sprintf("%06o\x00 ", sum))
+}
+
+func TestReviewIssueRegressions(t *testing.T) {
+	binDir := t.TempDir()
+
+	// Issue #3: 25-tar-arch create must not truncate/delete existing --output on error
+	// and must reject output aliasing any input.
+	t.Run("issue3-tar-create-safe-output", func(t *testing.T) {
+		bin := buildBin(t, binDir, "25-tar-arch")
+		dir := t.TempDir()
+		oldTar := filepath.Join(dir, "existing.tar")
+		sentinel := []byte("ORIGINAL-ARCHIVE-SENTINEL-BYTES")
+		if err := os.WriteFile(oldTar, sentinel, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		goodFile := filepath.Join(dir, "good.txt")
+		if err := os.WriteFile(goodFile, []byte("hello-tar\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Missing input must NOT truncate or remove existing --output.
+		_, errOut, code := runBinDir(t, dir, bin, nil, nil, "create", "--output", "existing.tar", "good.txt", "missing.txt")
+		got, err := os.ReadFile(oldTar)
+		if code != 1 || len(errOut) == 0 || err != nil || !bytes.Equal(got, sentinel) {
+			t.Fatalf("existing --output clobbered on missing input: code=%d err=%v content=%q stderr=%q", code, err, got, errOut)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-tar-")
+
+		// 2. Output aliasing input (same file) must be rejected without clobbering input.
+		_, errOut, code = runBinDir(t, dir, bin, nil, nil, "create", "--output", "good.txt", "good.txt")
+		gotGood, err := os.ReadFile(goodFile)
+		if code != 1 || len(errOut) == 0 || err != nil || string(gotGood) != "hello-tar\n" {
+			t.Fatalf("same-file output/input clobbered: code=%d err=%v content=%q stderr=%q", code, err, gotGood, errOut)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-tar-")
+
+		// 3. Output pointing to an existing directory must fail cleanly with no temp leftovers.
+		subDir := filepath.Join(dir, "outdir")
+		if err := os.Mkdir(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, _, code = runBinDir(t, dir, bin, nil, nil, "create", "--output", "outdir", "good.txt")
+		if code != 1 {
+			t.Fatalf("expected error for directory --output, got code=%d", code)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-tar-")
+
+		// 4. Valid overwrite replaces existing.tar atomically and leaves no temp files.
+		_, errOut, code = runBinDir(t, dir, bin, nil, nil, "create", "--output", "existing.tar", "good.txt")
+		if code != 0 || len(errOut) != 0 {
+			t.Fatalf("valid overwrite failed: code=%d stderr=%q", code, errOut)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-tar-")
+		out, errOut, code := runBinDir(t, dir, bin, nil, nil, "verify", "existing.tar")
+		if code != 0 || !strings.HasPrefix(string(out), "OK entries=1 ") {
+			t.Fatalf("verify overwritten tar failed: code=%d out=%q err=%q", code, out, errOut)
+		}
+	})
+
+	// Issue #4: 14-json-patch apply --in-place must use exclusive unique temp file,
+	// never clobbering pre-existing <doc>.wypn-tmp.
+	t.Run("issue4-json-patch-exclusive-tmp", func(t *testing.T) {
+		bin := buildBin(t, binDir, "14-json-patch")
+		dir := t.TempDir()
+		docPath := filepath.Join(dir, "doc.json")
+		siblingTmp := docPath + ".wypn-tmp"
+		patchOK := filepath.Join(dir, "ok.json")
+		patchFail := filepath.Join(dir, "fail.json")
+
+		siblingSentinel := []byte("UNRELATED-USER-FILE-DO-NOT-TOUCH")
+		_ = os.WriteFile(docPath, []byte(`{"a":1}`), 0o644)
+		_ = os.WriteFile(siblingTmp, siblingSentinel, 0o644)
+		_ = os.WriteFile(patchOK, []byte(`[{"op":"replace","path":"/a","value":42}]`), 0o644)
+		_ = os.WriteFile(patchFail, []byte(`[{"op":"test","path":"/a","value":999}]`), 0o644)
+
+		// Successful --in-place update must NOT touch doc.json.wypn-tmp
+		_, errOut, code := runBin(t, bin, nil, nil, "apply", "--patch", patchOK, "--in-place", docPath)
+		gotDoc, _ := os.ReadFile(docPath)
+		gotSib, err := os.ReadFile(siblingTmp)
+		if code != 0 || len(errOut) != 0 || string(gotDoc) != "{\"a\":42}\n" || err != nil || !bytes.Equal(gotSib, siblingSentinel) {
+			t.Fatalf("in-place ok failed: code=%d err=%q doc=%q sibErr=%v sib=%q", code, errOut, gotDoc, err, gotSib)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-patch-")
+
+		// Failed --in-place update must leave both doc.json and doc.json.wypn-tmp untouched
+		_, _, code = runBin(t, bin, nil, nil, "apply", "--patch", patchFail, "--in-place", docPath)
+		gotDoc, _ = os.ReadFile(docPath)
+		gotSib, err = os.ReadFile(siblingTmp)
+		if code != 1 || string(gotDoc) != "{\"a\":42}\n" || err != nil || !bytes.Equal(gotSib, siblingSentinel) {
+			t.Fatalf("in-place fail clobbered files: code=%d doc=%q sibErr=%v sib=%q", code, gotDoc, err, gotSib)
+		}
+		assertNoTmpPrefix(t, dir, ".wypn-patch-")
+	})
+
+	// Issue #5: 25-tar-arch extract from stdin (-) must pre-validate full archive before creating --dest.
+	t.Run("issue5-tar-extract-stdin-atomic", func(t *testing.T) {
+		bin := buildBin(t, binDir, "25-tar-arch")
+		dir := t.TempDir()
+		_ = os.WriteFile(filepath.Join(dir, "a.txt"), []byte("alpha\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, "b.txt"), []byte("beta\n"), 0o644)
+
+		_, errOut, code := runBinDir(t, dir, bin, nil, nil, "create", "--output", "valid.tar", "a.txt", "b.txt")
+		if code != 0 {
+			t.Fatalf("create valid.tar failed: code=%d err=%q", code, errOut)
+		}
+		validBytes, err := os.ReadFile(filepath.Join(dir, "valid.tar"))
+		if err != nil || len(validBytes) < 2048 {
+			t.Fatalf("read valid.tar: err=%v len=%d", err, len(validBytes))
+		}
+
+		// Truncated mid-entry-2 archive (entry #1 is completely valid!)
+		truncBytes := validBytes[:1200]
+		truncPath := filepath.Join(dir, "truncated.tar")
+		_ = os.WriteFile(truncPath, truncBytes, 0o644)
+
+		destStdinTrunc := filepath.Join(dir, "dest-stdin-trunc")
+		_, errOut, code = runBin(t, bin, truncBytes, nil, "extract", "--dest", destStdinTrunc, "-")
+		if code != 1 || len(errOut) == 0 {
+			t.Fatalf("expected failure for truncated stdin tar: code=%d err=%q", code, errOut)
+		}
+		if _, err := os.Stat(destStdinTrunc); !os.IsNotExist(err) {
+			t.Fatalf("dest directory %s must NOT be created for truncated stdin archive (err=%v)", destStdinTrunc, err)
+		}
+
+		destFileTrunc := filepath.Join(dir, "dest-file-trunc")
+		_, errOut, code = runBin(t, bin, nil, nil, "extract", "--dest", destFileTrunc, truncPath)
+		if code != 1 || len(errOut) == 0 {
+			t.Fatalf("expected failure for truncated file tar: code=%d err=%q", code, errOut)
+		}
+		if _, err := os.Stat(destFileTrunc); !os.IsNotExist(err) {
+			t.Fatalf("dest directory %s must NOT be created for truncated file archive (err=%v)", destFileTrunc, err)
+		}
+
+		// Zip-Slip in entry #2 (entry #1 is valid a.txt) piped via stdin (-)
+		zipSlipBytes := append([]byte(nil), validBytes...)
+		rewriteUSTARNameAndChecksum(zipSlipBytes[1024:1536], "../escape.txt")
+		destStdinSlip := filepath.Join(dir, "dest-stdin-slip")
+		_, errOut, code = runBin(t, bin, zipSlipBytes, nil, "extract", "--dest", destStdinSlip, "-")
+		if code != 1 || len(errOut) == 0 {
+			t.Fatalf("expected failure for zip-slip stdin tar: code=%d err=%q", code, errOut)
+		}
+		if _, err := os.Stat(destStdinSlip); !os.IsNotExist(err) {
+			t.Fatalf("dest directory %s must NOT be created for zip-slip stdin archive (err=%v)", destStdinSlip, err)
+		}
+
+		// Valid stdin extraction still works end-to-end
+		destStdinOK := filepath.Join(dir, "dest-stdin-ok")
+		_, errOut, code = runBin(t, bin, validBytes, nil, "extract", "--dest", destStdinOK, "-")
+		if code != 0 || len(errOut) != 0 {
+			t.Fatalf("valid stdin extract failed: code=%d err=%q", code, errOut)
+		}
+		gotA, _ := os.ReadFile(filepath.Join(destStdinOK, "a.txt"))
+		gotB, _ := os.ReadFile(filepath.Join(destStdinOK, "b.txt"))
+		if string(gotA) != "alpha\n" || string(gotB) != "beta\n" {
+			t.Fatalf("valid stdin extract mismatch: a=%q b=%q", gotA, gotB)
+		}
+	})
+
+	// Issues #6 & #7 CLI smoke checks
+	t.Run("issue6-and-7-exact-numeric-clis", func(t *testing.T) {
+		patchBin := buildBin(t, binDir, "14-json-patch")
+		schemaBin := buildBin(t, binDir, "15-json-schema")
+		dir := t.TempDir()
+
+		// Issue #7: 1 != 1e9223372036854775808 in RFC 6902 test op
+		pPath := filepath.Join(dir, "overflow.json")
+		_ = os.WriteFile(pPath, []byte(`[{"op":"test","path":"/x","value":1e9223372036854775808}]`), 0o644)
+		_, _, code := runBin(t, patchBin, []byte(`{"x":1}`), nil, "apply", "--patch", pPath)
+		if code != 1 {
+			t.Fatalf("expected exit 1 for 1 == 1e9223372036854775808 test op, got %d", code)
+		}
+
+		// Issue #6: maximum 9007199254740992 rejects both 9007199254740993 and 1e400
+		sPath := filepath.Join(dir, "max.json")
+		_ = os.WriteFile(sPath, []byte(`{"maximum":9007199254740992}`), 0o644)
+		for _, badInst := range []string{"9007199254740993", "1e400"} {
+			out, _, code := runBin(t, schemaBin, []byte(badInst), nil, "--schema", sPath)
+			if code != 1 || !strings.Contains(string(out), `"valid":false`) {
+				t.Fatalf("schema max rejected %s improperly: code=%d out=%q", badInst, code, out)
+			}
+		}
+	})
+}

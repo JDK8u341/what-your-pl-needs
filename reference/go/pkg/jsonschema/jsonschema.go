@@ -2,7 +2,6 @@ package jsonschema
 
 import (
 	"errors"
-	"math"
 
 	"github.com/JDK8u341/what-your-pl-needs/reference/go/pkg/clispec"
 	"github.com/JDK8u341/what-your-pl-needs/reference/go/pkg/coreio"
@@ -288,8 +287,7 @@ func (v *validator) validateNode(schema *jsonx.Value, schemaPtr string, inst *js
 }
 
 func isJSONInteger(raw string) bool {
-	_, _, exp := jsonpatch.NormalizeDecimal(raw)
-	return exp >= 0
+	return jsonx.ParseExactDecimal(raw).IsInteger()
 }
 
 func matchesSingleType(inst *jsonx.Value, typ string) bool {
@@ -390,58 +388,12 @@ func checkTypeConstEnum(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value
 	return nil
 }
 
-func pow10Checked(exp int64) (uint64, bool) {
-	if exp < 0 || exp > 18 {
-		return 0, false
-	}
-	var p uint64 = 1
-	for i := int64(0); i < exp; i++ {
-		p *= 10
-	}
-	return p, true
-}
-
-func isMultipleOf(instRaw, multRaw string, instF, multF float64) bool {
-	_, sigA, expA := jsonpatch.NormalizeDecimal(instRaw)
-	if sigA == "0" {
-		return true
-	}
-	_, sigB, expB := jsonpatch.NormalizeDecimal(multRaw)
-	if len(sigA) <= 18 && len(sigB) <= 18 {
-		va, okA := coreio.ParseUint64(sigA)
-		vb, okB := coreio.ParseUint64(sigB)
-		if okA && okB && vb > 0 {
-			diff := expA - expB
-			if diff >= 0 && diff <= 18 {
-				if p, ok := pow10Checked(diff); ok && va <= (^uint64(0))/p {
-					return (va*p)%vb == 0
-				}
-			} else if diff < 0 && -diff <= 18 {
-				if p, ok := pow10Checked(-diff); ok && vb <= (^uint64(0))/p {
-					return va%(vb*p) == 0
-				}
-			}
-		}
-	}
-	q := instF / multF
-	return math.Abs(q-math.Round(q)) <= 1e-9
-}
-
 func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, instPtr string, errs *[]ValidationError) error {
-	instF, err := inst.Float64()
-	if err != nil {
-		return nil
-	}
-
 	if minVal, ok := schema.ObjGet("minimum"); ok {
 		if minVal.Kind != jsonx.KindNumber {
 			return errors.New("jsonschema: minimum must be a number")
 		}
-		mf, err := minVal.Float64()
-		if err != nil {
-			return err
-		}
-		if instF < mf {
+		if jsonx.CompareDecimal(inst.NumRaw, minVal.NumRaw) < 0 {
 			*errs = append(*errs, ValidationError{
 				InstanceLocation: instPtr,
 				KeywordLocation:  schemaPtr + "/minimum",
@@ -455,11 +407,7 @@ func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, inst
 		if maxVal.Kind != jsonx.KindNumber {
 			return errors.New("jsonschema: maximum must be a number")
 		}
-		mf, err := maxVal.Float64()
-		if err != nil {
-			return err
-		}
-		if instF > mf {
+		if jsonx.CompareDecimal(inst.NumRaw, maxVal.NumRaw) > 0 {
 			*errs = append(*errs, ValidationError{
 				InstanceLocation: instPtr,
 				KeywordLocation:  schemaPtr + "/maximum",
@@ -473,11 +421,7 @@ func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, inst
 		if exMin.Kind != jsonx.KindNumber {
 			return errors.New("jsonschema: exclusiveMinimum must be a number")
 		}
-		mf, err := exMin.Float64()
-		if err != nil {
-			return err
-		}
-		if instF <= mf {
+		if jsonx.CompareDecimal(inst.NumRaw, exMin.NumRaw) <= 0 {
 			*errs = append(*errs, ValidationError{
 				InstanceLocation: instPtr,
 				KeywordLocation:  schemaPtr + "/exclusiveMinimum",
@@ -491,11 +435,7 @@ func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, inst
 		if exMax.Kind != jsonx.KindNumber {
 			return errors.New("jsonschema: exclusiveMaximum must be a number")
 		}
-		mf, err := exMax.Float64()
-		if err != nil {
-			return err
-		}
-		if instF >= mf {
+		if jsonx.CompareDecimal(inst.NumRaw, exMax.NumRaw) >= 0 {
 			*errs = append(*errs, ValidationError{
 				InstanceLocation: instPtr,
 				KeywordLocation:  schemaPtr + "/exclusiveMaximum",
@@ -509,11 +449,10 @@ func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, inst
 		if multVal.Kind != jsonx.KindNumber {
 			return errors.New("jsonschema: multipleOf must be a positive number")
 		}
-		mf, err := multVal.Float64()
-		if err != nil || mf <= 0 {
+		if jsonx.ParseExactDecimal(multVal.NumRaw).Sign() <= 0 {
 			return errors.New("jsonschema: multipleOf must be > 0")
 		}
-		if !isMultipleOf(inst.NumRaw, multVal.NumRaw, instF, mf) {
+		if !jsonx.IsMultipleOfDecimal(inst.NumRaw, multVal.NumRaw) {
 			*errs = append(*errs, ValidationError{
 				InstanceLocation: instPtr,
 				KeywordLocation:  schemaPtr + "/multipleOf",
@@ -526,11 +465,18 @@ func checkNumeric(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, inst
 }
 
 func parseNonNegIntKeyword(v *jsonx.Value, name string) (int, error) {
-	if v == nil || v.Kind != jsonx.KindNumber || !isJSONInteger(v.NumRaw) {
+	if v == nil || v.Kind != jsonx.KindNumber {
 		return 0, errors.New("jsonschema: " + name + " must be a non-negative integer")
 	}
+	d := jsonx.ParseExactDecimal(v.NumRaw)
+	if !d.IsInteger() {
+		return 0, errors.New("jsonschema: " + name + " must be a non-negative integer")
+	}
+	if d.Sign() < 0 || jsonx.CompareDecimal(v.NumRaw, "1073741824") > 0 {
+		return 0, errors.New("jsonschema: " + name + " out of range")
+	}
 	f, err := v.Float64()
-	if err != nil || f < 0 || f > float64(1<<30) {
+	if err != nil {
 		return 0, errors.New("jsonschema: " + name + " out of range")
 	}
 	return int(f), nil
@@ -574,6 +520,49 @@ func checkString(schema *jsonx.Value, schemaPtr string, inst *jsonx.Value, instP
 	return nil
 }
 
+func appendExactCanonicalKey(dst []byte, v *jsonx.Value) []byte {
+	if v == nil || v.Kind == jsonx.KindNull {
+		return append(dst, 'n')
+	}
+	switch v.Kind {
+	case jsonx.KindBool:
+		if v.Bool {
+			return append(dst, 't')
+		}
+		return append(dst, 'f')
+	case jsonx.KindNumber:
+		dst = append(dst, '#')
+		return append(dst, jsonx.ParseExactDecimal(v.NumRaw).CanonicalString()...)
+	case jsonx.KindString:
+		sb, _ := jsonx.EncodeCompact(v)
+		return append(dst, sb...)
+	case jsonx.KindArray:
+		dst = append(dst, '[')
+		for i, elem := range v.Arr {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			dst = appendExactCanonicalKey(dst, elem)
+		}
+		return append(dst, ']')
+	case jsonx.KindObject:
+		dst = append(dst, '{')
+		entries := v.ObjEntriesSortedUTF16()
+		for i, m := range entries {
+			if i > 0 {
+				dst = append(dst, ',')
+			}
+			kb, _ := jsonx.EncodeCompact(jsonx.StringVal(m.Key))
+			dst = append(dst, kb...)
+			dst = append(dst, ':')
+			dst = appendExactCanonicalKey(dst, m.Value)
+		}
+		return append(dst, '}')
+	default:
+		return append(dst, '?')
+	}
+}
+
 func hasDuplicateItems(arr []*jsonx.Value) bool {
 	if len(arr) <= 1 {
 		return false
@@ -590,14 +579,7 @@ func hasDuplicateItems(arr []*jsonx.Value) bool {
 	}
 	buckets := mapx.NewStringMap[[]int]()
 	for i, item := range arr {
-		b, err := jsonx.EncodeCanonicalJCS(item)
-		var key string
-		if err == nil {
-			key = string(b)
-		} else {
-			cb, _ := jsonx.EncodeCompact(item)
-			key = string(cb)
-		}
+		key := string(appendExactCanonicalKey(nil, item))
 		if idxs, ok := buckets.Get(key); ok {
 			for _, prev := range idxs {
 				if jsonpatch.DeepEqual(arr[prev], item) {

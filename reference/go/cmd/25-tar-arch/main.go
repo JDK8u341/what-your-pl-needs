@@ -53,6 +53,29 @@ func joinOSPath(base, relPosix string) string {
 	return base + "/" + relPosix
 }
 
+func parentDirOS(p string) string {
+	lastSep := -1
+	for i := len(p) - 1; i >= 0; i-- {
+		if p[i] == '/' || p[i] == '\\' {
+			lastSep = i
+			break
+		}
+	}
+	if lastSep < 0 {
+		if len(p) >= 2 && ((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) && p[1] == ':' {
+			return p[:2] + "."
+		}
+		return "."
+	}
+	if lastSep == 0 {
+		return p[:1]
+	}
+	if lastSep == 2 && p[1] == ':' {
+		return p[:3]
+	}
+	return p[:lastSep]
+}
+
 func dirOfPosix(p string) string {
 	last := -1
 	for i := len(p) - 1; i >= 0; i-- {
@@ -140,40 +163,86 @@ func cmdCreate(args []string) {
 		return coreio.CompareStrings(a.archPath, b.archPath)
 	})
 
-	var outFile *os.File
-	closeOut := false
-	if outPath == "-" {
-		outFile = os.Stdout
-	} else {
-		f, err := os.Create(outPath)
-		if err != nil {
-			runError(outPath + ": " + err.Error())
+	// Pre-flight validation BEFORE touching disk:
+	// 1. Every input must exist and be readable.
+	// 2. Output file must not alias any input file (os.SameFile + normalized path check).
+	// 3. Every archive path must fit USTAR prefix/name limits.
+	var outInfo os.FileInfo
+	var outStatErr error
+	var outNorm string
+	var outNormErr error
+	if outPath != "-" {
+		outInfo, outStatErr = os.Stat(outPath)
+		if outStatErr == nil && outInfo.IsDir() {
+			runError("output path is a directory: " + outPath)
 		}
-		outFile = f
-		closeOut = true
+		outNorm, outNormErr = tarx.NormalizeCreatePath(outPath)
+	}
+	for _, it := range items {
+		inInfo, err := os.Stat(it.diskPath)
+		if err != nil {
+			runError(it.diskPath + ": " + err.Error())
+		}
+		if outPath != "-" {
+			if outStatErr == nil && os.SameFile(inInfo, outInfo) {
+				runError("output path cannot be the same file as input: " + it.diskPath)
+			}
+			if outNormErr == nil && outNorm == it.archPath {
+				runError("output path cannot match input path: " + it.diskPath)
+			}
+		}
+		archCheck := it.archPath
+		if inInfo.IsDir() && (len(archCheck) == 0 || archCheck[len(archCheck)-1] != '/') {
+			archCheck += "/"
+		}
+		if _, _, err := tarx.SplitUSTARPath(archCheck); err != nil {
+			runError(err.Error())
+		}
 	}
 
-	tw := tarx.NewWriter(coreio.NewBufWriter(outFile))
+	if outPath == "-" {
+		tw := tarx.NewWriter(coreio.NewBufWriter(os.Stdout))
+		for _, it := range items {
+			if err := addOneEntry(tw, it.diskPath, it.archPath, mtime); err != nil {
+				runError(err.Error())
+			}
+		}
+		if err := tw.Close(); err != nil {
+			runError(err.Error())
+		}
+		return
+	}
+
+	// Write to an exclusive temp file in the SAME directory as outPath, and replace outPath
+	// via os.Rename ONLY after the archive is completely written and closed.
+	tmpFile, err := os.CreateTemp(parentDirOS(outPath), ".wypn-tar-*")
+	if err != nil {
+		runError(outPath + ": " + err.Error())
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+
+	tw := tarx.NewWriter(coreio.NewBufWriter(tmpFile))
 	for _, it := range items {
 		if err := addOneEntry(tw, it.diskPath, it.archPath, mtime); err != nil {
-			if closeOut {
-				_ = outFile.Close()
-				_ = os.Remove(outPath)
-			}
+			cleanupTmp()
 			runError(err.Error())
 		}
 	}
 	if err := tw.Close(); err != nil {
-		if closeOut {
-			_ = outFile.Close()
-			_ = os.Remove(outPath)
-		}
+		cleanupTmp()
 		runError(err.Error())
 	}
-	if closeOut {
-		if err := outFile.Close(); err != nil {
-			runError(err.Error())
-		}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		runError(err.Error())
+	}
+	if err := os.Rename(tmpPath, outPath); err != nil {
+		_ = os.Remove(tmpPath)
+		runError(outPath + ": " + err.Error())
 	}
 }
 
@@ -441,59 +510,118 @@ func cmdExtract(args []string) {
 		usageError("extract requires --dest <DIR> and <ARCHIVE.tar | ->")
 	}
 
-	// If reading from a seekable file, pre-verify EVERY header before writing a single byte to disk.
-	if archPath != "-" {
-		vf, err := os.Open(archPath)
+	if err := extractArchive(destDir, archPath); err != nil {
+		runError(err.Error())
+	}
+}
+
+func spoolStdinToTempFile() (string, error) {
+	tmp, err := os.CreateTemp("", "wypn-tar-stdin-*")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	br := coreio.NewBufReader(os.Stdin)
+	bw := coreio.NewBufWriter(tmp)
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := br.ReadChunk(buf)
+		if n > 0 {
+			if werr := bw.WriteBytes(buf[:n]); werr != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				return "", werr
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+		if rerr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return "", rerr
+		}
+	}
+	if err := bw.Flush(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func preValidateArchiveFile(path string) error {
+	vf, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer vf.Close()
+
+	vtr := tarx.NewReader(coreio.NewBufReader(vf))
+	for {
+		hdr, err := vtr.NextHeader()
+		if err == io.EOF {
+			return nil
+		}
 		if err != nil {
-			runError(archPath + ": " + err.Error())
+			return err
 		}
-		vtr := tarx.NewReader(coreio.NewBufReader(vf))
-		for {
-			hdr, err := vtr.NextHeader()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				_ = vf.Close()
-				runError(err.Error())
-			}
-			if _, err := tarx.VerifySafePath(hdr.Path, hdr.Typeflag, hdr.Linkname); err != nil {
-				_ = vf.Close()
-				runError(err.Error())
-			}
-			if err := vtr.SkipPayload(); err != nil {
-				_ = vf.Close()
-				runError(err.Error())
-			}
+		if _, err := tarx.VerifySafePath(hdr.Path, hdr.Typeflag, hdr.Linkname); err != nil {
+			return err
 		}
-		_ = vf.Close()
+		if err := vtr.SkipPayload(); err != nil {
+			return err
+		}
+	}
+}
+
+func extractArchive(destDir, archPath string) error {
+	actualPath := archPath
+	if archPath == "-" {
+		spoolPath, err := spoolStdinToTempFile()
+		if err != nil {
+			return err
+		}
+		defer os.Remove(spoolPath)
+		actualPath = spoolPath
+	}
+
+	// Pass 1: Pre-validate EVERY entry (headers, checksums, truncation, Zip-Slip, symlink escapes)
+	// BEFORE creating destDir or writing a single byte to disk!
+	if err := preValidateArchiveFile(actualPath); err != nil {
+		return err
 	}
 
 	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		runError(destDir + ": " + err.Error())
+		return err
 	}
 
-	f, shouldClose := openArchiveInput(archPath)
-	if shouldClose {
-		defer f.Close()
+	f, err := os.Open(actualPath)
+	if err != nil {
+		return err
 	}
+	defer f.Close()
 
 	tr := tarx.NewReader(coreio.NewBufReader(f))
 	for {
 		hdr, err := tr.NextHeader()
 		if err == io.EOF {
-			break
+			return nil
 		}
 		if err != nil {
-			runError(err.Error())
+			return err
 		}
 		cleanRel, serr := tarx.VerifySafePath(hdr.Path, hdr.Typeflag, hdr.Linkname)
 		if serr != nil {
-			runError(serr.Error())
+			return serr
 		}
 		if cleanRel == "." {
 			if err := tr.SkipPayload(); err != nil {
-				runError(err.Error())
+				return err
 			}
 			continue
 		}
@@ -502,28 +630,28 @@ func cmdExtract(args []string) {
 		switch hdr.Typeflag {
 		case tarx.TypeDir:
 			if err := os.MkdirAll(outPath, 0o755); err != nil {
-				runError(outPath + ": " + err.Error())
+				return err
 			}
 			if err := tr.SkipPayload(); err != nil {
-				runError(err.Error())
+				return err
 			}
 		case tarx.TypeReg, tarx.TypeRegA:
 			if parent := dirOfPosix(cleanRel); len(parent) > 0 {
 				if err := os.MkdirAll(joinOSPath(destDir, parent), 0o755); err != nil {
-					runError(err.Error())
+					return err
 				}
 			}
 			if err := writeExtractedFile(tr, outPath); err != nil {
-				runError(outPath + ": " + err.Error())
+				return err
 			}
 		case tarx.TypeSymlink, tarx.TypeLink:
 			// Safe internal link already verified inside jail; skip OS symlink creation for unprivileged Windows portability.
 			if err := tr.SkipPayload(); err != nil {
-				runError(err.Error())
+				return err
 			}
 		default:
 			if err := tr.SkipPayload(); err != nil {
-				runError(err.Error())
+				return err
 			}
 		}
 	}

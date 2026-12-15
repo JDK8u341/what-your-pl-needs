@@ -3,10 +3,13 @@ package harness
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -115,6 +118,106 @@ func TestHelperProcess(t *testing.T) {
 				_, _ = fmt.Fprintln(f, rest[1])
 				_ = f.Close()
 			}
+		}
+		os.Exit(0)
+	case "spawn-orphan-child":
+		// Spawns a descendant holding inherited stdout/stderr for <ms>, waits until it writes <pidFile>,
+		// then exits immediately with code 0!
+		if len(rest) < 3 {
+			os.Exit(2)
+		}
+		selfExe, err := os.Executable()
+		if err != nil {
+			os.Exit(1)
+		}
+		child := exec.Command(selfExe, "-test.run=^TestHelperProcess$", "--", "sleep-with-pid", rest[0], rest[1], rest[2])
+		child.Env = os.Environ()
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		// Wait briefly until child has written its PID file so the test can assert child termination.
+		for i := 0; i < 100; i++ {
+			if _, err := os.Stat(rest[1]); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		os.Exit(0)
+	case "sleep-with-pid":
+		if len(rest) < 3 {
+			os.Exit(2)
+		}
+		ms, _ := strconv.Atoi(rest[0])
+		_ = os.WriteFile(rest[1], []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+		_ = os.WriteFile(rest[2], []byte("survived\n"), 0o644)
+		fmt.Print("child-done\n")
+		os.Exit(0)
+	case "retry-spike-rss":
+		// Args: <counterFile> <allocMBOnRetry> <firstSleepMs>
+		// Attempt 1: sleeps firstSleepMs without allocating (triggers scaling retry!).
+		// Attempt 2+: allocates & touches allocMBOnRetry MiB and exits quickly.
+		if len(rest) < 3 {
+			os.Exit(2)
+		}
+		counterFile := rest[0]
+		allocMB, _ := strconv.Atoi(rest[1])
+		firstSleepMs, _ := strconv.Atoi(rest[2])
+		count := 0
+		if b, err := os.ReadFile(counterFile); err == nil {
+			count, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+		count++
+		_ = os.WriteFile(counterFile, []byte(strconv.Itoa(count)), 0o644)
+		if count == 1 {
+			time.Sleep(time.Duration(firstSleepMs) * time.Millisecond)
+			fmt.Print("ok\n")
+			os.Exit(0)
+		}
+		size := allocMB * 1024 * 1024
+		buf := make([]byte, size)
+		var sum byte
+		for i := 0; i < size; i += 4096 {
+			buf[i] = byte(i)
+			sum ^= buf[i]
+		}
+		fmt.Printf("ok\n")
+		_ = sum
+		os.Exit(0)
+	case "interp-run":
+		// Simulates an interpreter: rest[0]=<scriptPath> (anchored via {workdir}), rest[1]=<relativeFixture>.
+		if len(rest) < 2 {
+			fmt.Fprintln(os.Stderr, "interp-run requires <script> <file>")
+			os.Exit(2)
+		}
+		sData, err := os.ReadFile(rest[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read script %q: %v\n", rest[0], err)
+			os.Exit(1)
+		}
+		fData, err := os.ReadFile(rest[1])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read fixture %q: %v\n", rest[1], err)
+			os.Exit(1)
+		}
+		fmt.Printf("script=%s data=%s\n", strings.TrimSpace(string(sData)), strings.TrimSpace(string(fData)))
+		os.Exit(0)
+	case "sandbox-stdin-check":
+		// Reads fixture input.dat from cwd and stdin; prints deterministic summary.
+		// If rest[0] == "fail", exits 1 with stderr diagnostic.
+		fData, err := os.ReadFile("input.dat")
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "missing input.dat: %v\n", err)
+			os.Exit(2)
+		}
+		inData, _ := io.ReadAll(os.Stdin)
+		fmt.Printf("file=%s stdin=%s\n", strings.TrimSpace(string(fData)), strings.TrimSpace(string(inData)))
+		if len(rest) > 0 && rest[0] == "fail" {
+			fmt.Fprint(os.Stderr, "subcall-sandbox-failure\n")
+			os.Exit(1)
 		}
 		os.Exit(0)
 	default:
@@ -531,6 +634,450 @@ func TestCalibrationAutoBuildsID01OnFreshDir(t *testing.T) {
 		}
 		if len(res.Challenges) != 1 || res.Challenges[0].Status != StatusPass {
 			t.Fatalf("expected #05 PASS, got %+v", res.Challenges)
+		}
+	})
+}
+
+// TestGate2SubcallAccountingSharedDeadlineAndRetryRSS verifies all parts of Issue #2:
+// (a) secondary act.Invoke RSS spike exceeds limit -> MUST FAIL Gate 2;
+// (b) scaling retry RSS spike exceeds limit -> MUST FAIL Gate 2;
+// (c) primary + act.Invoke combined exceed shared case timeout -> MUST timeout;
+// (d) ComputeScalingRatioWithInvocations subtracts InvocationCount * T_boot cleanly.
+func TestGate2SubcallAccountingSharedDeadlineAndRetryRSS(t *testing.T) {
+	baseCmd := helperRunCmd(t)
+	cfg := &config.Config{
+		Language:  config.LanguageConfig{Name: "TestHelper"},
+		Lifecycle: config.LifecycleConfig{RunCmd: baseCmd},
+		Env:       map[string]string{"WYPN_TEST_HELPER": "1"},
+		BaseDir:   t.TempDir(),
+	}
+	r := NewRunner(cfg, RunOptions{SkipCalibrate: true, ReproDir: filepath.Join(t.TempDir(), ".repro")})
+	zeroBase := Baseline{} // M_base=0 so alloc 48MB clearly exceeds 32 MiB
+
+	t.Run("subcall_rss_blowup_fails_gate2", func(t *testing.T) {
+		s := suites.ChallengeSuite{
+			ID: 30, Slug: "subcall-rss", Stage: 3, HostTier: "L2", HarnessMode: "cli-stdio",
+			Cases: func() []suites.TestCase {
+				return []suites.TestCase{
+					{Name: "smoke", Category: suites.CategorySmoke, Argv: []string{"noop"}, Oracle: oracle.ExactBytes{Expected: nil}},
+					{
+						Name:     "stress-compound-rss",
+						Category: suites.CategoryStress,
+						Argv:     []string{"noop"},
+						Timeout:  15 * time.Second,
+						Oracle: oracle.CustomFunc{
+							Label: "InvokeAlloc48",
+							Fn: func(act oracle.Actual) oracle.Result {
+								sub, err := act.Invoke([]string{"alloc", "48"}, nil)
+								if err != nil || sub.ExitCode != 0 {
+									return oracle.Result{Passed: false, Message: fmt.Sprintf("subcall err=%v exit=%d", err, sub.ExitCode)}
+								}
+								return oracle.Result{Passed: true, Message: "ok"}
+							},
+						},
+						Stress: &suites.StressSpec{
+							MaxWorkingRSSBytes: 32 * 1024 * 1024,
+						},
+					},
+				}
+			},
+		}
+		cr := r.RunSuite(context.Background(), s, zeroBase)
+		if cr.Status != StatusFailGate2 {
+			t.Fatalf("expected FAIL_GATE2 when act.Invoke allocates 48MB under 32MB ceiling, got %s (%+v)", cr.Status, cr.Cases)
+		}
+		sc := cr.Cases[1]
+		if !strings.Contains(sc.Message, "peak RSS exceeded ceiling") {
+			t.Fatalf("expected RSS ceiling message, got %q", sc.Message)
+		}
+		if sc.InvocationCount != 2 {
+			t.Fatalf("InvocationCount = %d, want 2", sc.InvocationCount)
+		}
+		if sc.PeakRSSBytes < 40*1024*1024 {
+			t.Fatalf("PeakRSSBytes = %d, want >= 40 MiB from secondary act.Invoke", sc.PeakRSSBytes)
+		}
+	})
+
+	t.Run("scaling_retry_rss_spike_fails_gate2", func(t *testing.T) {
+		counterFile := filepath.Join(t.TempDir(), "retry.cnt")
+		s := suites.ChallengeSuite{
+			ID: 30, Slug: "retry-rss", Stage: 3, HostTier: "L2", HarnessMode: "cli-stdio",
+			Cases: func() []suites.TestCase {
+				return []suites.TestCase{
+					{Name: "smoke", Category: suites.CategorySmoke, Argv: []string{"noop"}, Oracle: oracle.ExactBytes{Expected: nil}},
+					{
+						Name:     "stress-retry-rss",
+						Category: suites.CategoryStress,
+						Argv:     []string{"retry-spike-rss", counterFile, "48", "180"},
+						Timeout:  15 * time.Second,
+						Oracle:   oracle.ExactBytes{Expected: []byte("ok\n")},
+						Stress: &suites.StressSpec{
+							MaxWorkingRSSBytes: 32 * 1024 * 1024,
+							Scaling: &suites.ScalingSpec{
+								SmallArgv:       []string{"sleep", "20"},
+								SmallOracle:     oracle.ExactBytes{Expected: []byte("slept\n")},
+								MaxRatio:        3.0, // Attempt 1 (180ms/20ms=9 > 3) triggers retries; retries spike RSS to 48MB!
+								MinBaseDuration: 10 * time.Millisecond,
+							},
+						},
+					},
+				}
+			},
+		}
+		cr := r.RunSuite(context.Background(), s, zeroBase)
+		if cr.Status != StatusFailGate2 {
+			t.Fatalf("expected FAIL_GATE2 when scaling retry spikes RSS above 32 MiB, got %s (%+v)", cr.Status, cr.Cases)
+		}
+		if !strings.Contains(cr.Cases[1].Message, "peak RSS exceeded ceiling") {
+			t.Fatalf("expected RSS ceiling failure after retry, got %q", cr.Cases[1].Message)
+		}
+	})
+
+	t.Run("shared_deadline_across_primary_and_subcall", func(t *testing.T) {
+		s := suites.ChallengeSuite{
+			ID: 30, Slug: "shared-deadline", Stage: 3, HostTier: "L2", HarnessMode: "cli-stdio",
+			Cases: func() []suites.TestCase {
+				return []suites.TestCase{
+					{
+						Name:     "combined-timeout",
+						Category: suites.CategorySmoke,
+						Argv:     []string{"sleep", "500"},
+						Timeout:  800 * time.Millisecond,
+						Oracle: oracle.CustomFunc{
+							Label: "SecondSleepExceedsRemaining",
+							Fn: func(act oracle.Actual) oracle.Result {
+								// Remaining budget is ~300ms; sleeping 1500ms MUST hit the shared deadline!
+								_, err := act.Invoke([]string{"sleep", "1500"}, nil)
+								if err != nil {
+									return oracle.Result{Passed: false, Message: err.Error()}
+								}
+								return oracle.Result{Passed: true, Message: "unexpectedly succeeded"}
+							},
+						},
+					},
+				}
+			},
+		}
+		start := time.Now()
+		cr := r.RunSuite(context.Background(), s, zeroBase)
+		elapsed := time.Since(start)
+		if cr.Status != StatusFailGate1 || !cr.Cases[0].TimedOut {
+			t.Fatalf("expected shared deadline timeout, got status=%s timedOut=%v msg=%q",
+				cr.Status, cr.Cases[0].TimedOut, cr.Cases[0].Message)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("shared deadline took too long: %s", elapsed)
+		}
+	})
+
+	t.Run("scaling_ratio_with_invocations", func(t *testing.T) {
+		// 2 invocations each, T_boot=10ms:
+		// T(N)=40ms -> net=40-20=20ms; T(10N)=220ms -> net=220-20=200ms -> ratio=10.0
+		got := ComputeScalingRatioWithInvocations(40*time.Millisecond, 2, 220*time.Millisecond, 2, 10*time.Millisecond, 10*time.Millisecond)
+		if got < 9.99 || got > 10.01 {
+			t.Fatalf("ComputeScalingRatioWithInvocations = %f, want 10.0", got)
+		}
+	})
+}
+
+// TestGate1EnforcesMaxWorkingRSSBytes verifies Issue #9:
+// A Gate 1 case (e.g., adversarial decompression/length bomb) that returns the expected exit code
+// and stdout MUST STILL FAIL Gate 1 if its PeakRSS exceeds M_base + MaxWorkingRSSBytes.
+func TestGate1EnforcesMaxWorkingRSSBytes(t *testing.T) {
+	baseCmd := helperRunCmd(t)
+	reproDir := filepath.Join(t.TempDir(), ".wypn-repro")
+	cfg := &config.Config{
+		Language:  config.LanguageConfig{Name: "TestHelper"},
+		Lifecycle: config.LifecycleConfig{RunCmd: baseCmd},
+		Env:       map[string]string{"WYPN_TEST_HELPER": "1"},
+		BaseDir:   t.TempDir(),
+	}
+	r := NewRunner(cfg, RunOptions{ReproDir: reproDir})
+	base, err := r.Calibrate(context.Background())
+	if err != nil {
+		t.Fatalf("Calibrate: %v", err)
+	}
+
+	s := suites.ChallengeSuite{
+		ID: 27, Slug: "bomb-rss", Stage: 3, HostTier: "L1", HarnessMode: "fs-sandbox",
+		Cases: func() []suites.TestCase {
+			return []suites.TestCase{
+				{
+					Name:               "adversarial_bomb_over_budget",
+					Category:           suites.CategoryAdversarial,
+					Argv:               []string{"alloc", "28"},
+					MaxWorkingRSSBytes: 8 * 1024 * 1024,
+					Oracle: oracle.CustomFunc{
+						Label: "CorrectExitAndStdout",
+						Fn: func(act oracle.Actual) oracle.Result {
+							if act.ExitCode == 0 && strings.HasPrefix(string(act.Stdout), "allocated=28MB") {
+								return oracle.Result{Passed: true, Message: "ok"}
+							}
+							return oracle.Result{Passed: false, Message: "unexpected output"}
+						},
+					},
+				},
+			}
+		},
+	}
+
+	cr := r.RunSuite(context.Background(), s, base)
+	if cr.Status != StatusFailGate1 || cr.Gate1Passed {
+		t.Fatalf("expected Gate 1 FAIL on RSS ceiling breach, got status=%s gate1=%v (%+v)", cr.Status, cr.Gate1Passed, cr.Cases)
+	}
+	if !strings.Contains(cr.Cases[0].Message, "peak RSS exceeded ceiling") {
+		t.Fatalf("expected peak RSS failure message, got %q", cr.Cases[0].Message)
+	}
+	if cr.Cases[0].ReproDir == "" {
+		t.Fatalf("expected repro bundle to be written on Gate 1 RSS failure")
+	}
+}
+
+// TestInterpreterWorkdirScriptInSandbox verifies Issue #10:
+// An interpreter run_cmd using "{workdir}/scripts/{id}-{slug}.script" resolves the script from
+// the project root while challenge relative fixture paths (bin.dat) still resolve inside fs-sandbox.
+func TestInterpreterWorkdirScriptInSandbox(t *testing.T) {
+	baseCmd := helperRunCmd(t)
+	projectRoot := t.TempDir()
+	scriptPath := filepath.Join(projectRoot, "scripts", "04-headtail.script")
+	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
+		t.Fatalf("mkdir scripts: %v", err)
+	}
+	if err := os.WriteFile(scriptPath, []byte("headtail-vm-v1\n"), 0o644); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+
+	cfg := &config.Config{
+		Language: config.LanguageConfig{Name: "InterpPL"},
+		Lifecycle: config.LifecycleConfig{
+			RunCmd: append(append([]string(nil), baseCmd...), "interp-run", "{workdir}/scripts/{id}-{slug}.script"),
+		},
+		Env:     map[string]string{"WYPN_TEST_HELPER": "1"},
+		BaseDir: projectRoot,
+	}
+	r := NewRunner(cfg, RunOptions{SkipCalibrate: true})
+	s := suites.ChallengeSuite{
+		ID: 4, Slug: "headtail", Stage: 1, HostTier: "L1", HarnessMode: "fs-sandbox",
+		Cases: func() []suites.TestCase {
+			return []suites.TestCase{
+				{
+					Name:     "sandbox_fixture_with_workdir_script",
+					Category: suites.CategorySmoke,
+					Argv:     []string{"bin.dat"},
+					Fixtures: []suites.FixtureFile{
+						{RelPath: "bin.dat", Content: []byte("sandbox-payload-42\n")},
+					},
+					Oracle: oracle.ExactBytes{
+						Expected: []byte("script=headtail-vm-v1 data=sandbox-payload-42\n"),
+					},
+				},
+			}
+		},
+	}
+
+	cr := r.RunSuite(context.Background(), s, Baseline{})
+	if cr.Status != StatusPass {
+		t.Fatalf("expected interpreter {workdir} + fs-sandbox case to PASS, got %+v", cr)
+	}
+}
+
+// TestReproBundleReplaySandboxStreamAndSubcalls verifies Issue #11:
+// Failing fs-sandbox + StdinGen + act.Invoke cases save complete replayable repro bundles
+// (sandbox/ input snapshot, stdin.bin or 64 KiB stdin_sample.bin + SHA-256, and subcall_* trace),
+// and replaying from the repro bundle in a brand-new temp dir reproduces the exact failure.
+func TestReproBundleReplaySandboxStreamAndSubcalls(t *testing.T) {
+	baseCmd := helperRunCmd(t)
+	reproRoot := filepath.Join(t.TempDir(), ".wypn-repro")
+	cfg := &config.Config{
+		Language:  config.LanguageConfig{Name: "TestHelper"},
+		Lifecycle: config.LifecycleConfig{RunCmd: baseCmd},
+		Env:       map[string]string{"WYPN_TEST_HELPER": "1"},
+		BaseDir:   t.TempDir(),
+	}
+	r := NewRunner(cfg, RunOptions{SkipCalibrate: true, ReproDir: reproRoot})
+
+	t.Run("replay_sandbox_stream_and_subcall_failure", func(t *testing.T) {
+		streamedInput := []byte("streamed-stdin-payload\n")
+		streamedSHA := sha256.Sum256(streamedInput)
+		fixtureBytes := []byte("fixture-secret-77\n")
+
+		s := suites.ChallengeSuite{
+			ID: 14, Slug: "replay-case", Stage: 2, HostTier: "L1", HarnessMode: "fs-sandbox",
+			Cases: func() []suites.TestCase {
+				return []suites.TestCase{
+					{
+						Name:     "sandbox_subcall_fail",
+						Category: suites.CategoryConformance,
+						Argv:     []string{"sandbox-stdin-check"},
+						Fixtures: []suites.FixtureFile{
+							{RelPath: "input.dat", Content: fixtureBytes},
+						},
+						StdinGen: func(w io.Writer) error {
+							_, err := w.Write(streamedInput)
+							return err
+						},
+						Oracle: oracle.CustomFunc{
+							Label: "PrimaryThenFailingSubcall",
+							Fn: func(act oracle.Actual) oracle.Result {
+								if act.ExitCode != 0 {
+									return oracle.Result{Passed: false, Message: "primary failed"}
+								}
+								sub, err := act.Invoke([]string{"sandbox-stdin-check", "fail"}, []byte("subcall-in\n"))
+								if err != nil {
+									return oracle.Result{Passed: false, Message: err.Error()}
+								}
+								return (oracle.ExactBytes{Expected: []byte("expected-ok\n"), WantExit: 0}).Verify(sub)
+							},
+						},
+					},
+				}
+			},
+		}
+
+		cr := r.RunSuite(context.Background(), s, Baseline{})
+		if cr.Status != StatusFailGate1 {
+			t.Fatalf("expected FAIL_GATE1, got %s", cr.Status)
+		}
+		bundleDir := cr.Cases[0].ReproDir
+		if bundleDir == "" {
+			t.Fatal("expected ReproDir to be set")
+		}
+
+		var meta ReproMeta
+		metaBytes, err := os.ReadFile(filepath.Join(bundleDir, "meta.json"))
+		if err != nil {
+			t.Fatalf("read meta.json: %v", err)
+		}
+		if err := json.Unmarshal(metaBytes, &meta); err != nil {
+			t.Fatalf("unmarshal meta.json: %v", err)
+		}
+		if !meta.StdinStreamed || meta.StdinTruncated || meta.StdinBytes != int64(len(streamedInput)) || meta.StdinSHA256 != hex.EncodeToString(streamedSHA[:]) {
+			t.Fatalf("unexpected stdin metadata: %+v", meta)
+		}
+		if meta.SandboxDir != "sandbox" || len(meta.SandboxFiles) != 1 || meta.SandboxFiles[0] != "input.dat" {
+			t.Fatalf("unexpected sandbox metadata: dir=%q files=%v", meta.SandboxDir, meta.SandboxFiles)
+		}
+		if meta.FailedInvocation != "subcall_1" || len(meta.Subcalls) != 1 {
+			t.Fatalf("unexpected subcall metadata: failed=%q subcalls=%+v", meta.FailedInvocation, meta.Subcalls)
+		}
+
+		// Verify sandbox snapshot + streamed stdin.bin + subcall payload files exist with exact contents.
+		gotSnap, err := os.ReadFile(filepath.Join(bundleDir, "sandbox", "input.dat"))
+		if err != nil || !bytes.Equal(gotSnap, fixtureBytes) {
+			t.Fatalf("sandbox/input.dat mismatch: err=%v got=%q", err, gotSnap)
+		}
+		gotStdin, err := os.ReadFile(filepath.Join(bundleDir, "stdin.bin"))
+		if err != nil || !bytes.Equal(gotStdin, streamedInput) {
+			t.Fatalf("stdin.bin mismatch: err=%v got=%q", err, gotStdin)
+		}
+		scMeta := meta.Subcalls[0]
+		subStdin, err := os.ReadFile(filepath.Join(bundleDir, scMeta.StdinFile))
+		if err != nil || string(subStdin) != "subcall-in\n" {
+			t.Fatalf("subcall stdin mismatch: err=%v got=%q", err, subStdin)
+		}
+
+		// REPLAY TEST: populate a brand-new temp directory ONLY from the repro bundle's sandbox/,
+		// run the failing subcall command recorded in meta.json with its recorded stdin, and verify
+		// it reproduces the EXACT exit code, stdout, and stderr!
+		replayDir := t.TempDir()
+		for _, rel := range meta.SandboxFiles {
+			srcBytes, err := os.ReadFile(filepath.Join(bundleDir, meta.SandboxDir, filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatalf("read repro sandbox file %s: %v", rel, err)
+			}
+			dst := filepath.Join(replayDir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatalf("mkdir replay dir: %v", err)
+			}
+			if err := os.WriteFile(dst, srcBytes, 0o644); err != nil {
+				t.Fatalf("write replay file: %v", err)
+			}
+		}
+
+		// Replay primary command using repro sandbox/ + stdin.bin
+		primReplay := RunProcess(context.Background(), ProcessSpec{
+			Argv:    meta.Command,
+			WorkDir: replayDir,
+			Env:     map[string]string{"WYPN_TEST_HELPER": "1"},
+			Stdin:   gotStdin,
+			Timeout: 10 * time.Second,
+		})
+		if primReplay.ExitCode != 0 || string(primReplay.Stdout) != "file=fixture-secret-77 stdin=streamed-stdin-payload\n" {
+			t.Fatalf("primary replay mismatch: exit=%d stdout=%q stderr=%q", primReplay.ExitCode, primReplay.Stdout, primReplay.Stderr)
+		}
+
+		// Replay failing subcall_1 using repro sandbox/ + subcall_1_stdin.bin
+		subReplay := RunProcess(context.Background(), ProcessSpec{
+			Argv:    scMeta.Command,
+			WorkDir: replayDir,
+			Env:     map[string]string{"WYPN_TEST_HELPER": "1"},
+			Stdin:   subStdin,
+			Timeout: 10 * time.Second,
+		})
+		wantSubStdout, _ := os.ReadFile(filepath.Join(bundleDir, scMeta.StdoutFile))
+		wantSubStderr, _ := os.ReadFile(filepath.Join(bundleDir, scMeta.StderrFile))
+		if subReplay.ExitCode != scMeta.ExitCode || !bytes.Equal(subReplay.Stdout, wantSubStdout) || !bytes.Equal(subReplay.Stderr, wantSubStderr) {
+			t.Fatalf("subcall replay mismatch: got(exit=%d out=%q err=%q) want(exit=%d out=%q err=%q)",
+				subReplay.ExitCode, subReplay.Stdout, subReplay.Stderr, scMeta.ExitCode, wantSubStdout, wantSubStderr)
+		}
+	})
+
+	t.Run("large_streamed_stdin_saves_64k_sample_and_sha256", func(t *testing.T) {
+		const totalSize = 1536 * 1024 // 1.5 MiB (> 1 MiB cap)
+		chunk := bytes.Repeat([]byte("Z"), 32*1024)
+		h := sha256.New()
+		for off := 0; off < totalSize; off += len(chunk) {
+			_, _ = h.Write(chunk)
+		}
+		wantSHA := hex.EncodeToString(h.Sum(nil))
+
+		s := suites.ChallengeSuite{
+			ID: 21, Slug: "big-stream", Stage: 3, HostTier: "L1", HarnessMode: "cli-stdio",
+			Cases: func() []suites.TestCase {
+				return []suites.TestCase{
+					{
+						Name:     "large_stream_fail",
+						Category: suites.CategoryConformance,
+						Argv:     []string{"fail"},
+						StdinGen: func(w io.Writer) error {
+							for off := 0; off < totalSize; off += len(chunk) {
+								if _, err := w.Write(chunk); err != nil {
+									return err
+								}
+							}
+							return nil
+						},
+						Oracle: oracle.ExactBytes{Expected: []byte("never\n")},
+					},
+				}
+			},
+		}
+
+		cr := r.RunSuite(context.Background(), s, Baseline{})
+		if cr.Status != StatusFailGate1 {
+			t.Fatalf("expected FAIL_GATE1, got %s", cr.Status)
+		}
+		bundleDir := cr.Cases[0].ReproDir
+		var meta ReproMeta
+		metaBytes, _ := os.ReadFile(filepath.Join(bundleDir, "meta.json"))
+		if err := json.Unmarshal(metaBytes, &meta); err != nil {
+			t.Fatalf("unmarshal meta: %v", err)
+		}
+		if !meta.StdinStreamed || !meta.StdinTruncated || meta.StdinSampleFile != "stdin_sample.bin" {
+			t.Fatalf("expected truncated stdin sample metadata, got %+v", meta)
+		}
+		if meta.StdinBytes != totalSize || meta.StdinSHA256 != wantSHA {
+			t.Fatalf("stdin len/sha mismatch: got (%d, %s), want (%d, %s)", meta.StdinBytes, meta.StdinSHA256, totalSize, wantSHA)
+		}
+		sampleBytes, err := os.ReadFile(filepath.Join(bundleDir, "stdin_sample.bin"))
+		if err != nil || len(sampleBytes) != maxReproStreamSampleBytes {
+			t.Fatalf("stdin_sample.bin err=%v len=%d want=%d", err, len(sampleBytes), maxReproStreamSampleBytes)
+		}
+		if _, err := os.Stat(filepath.Join(bundleDir, "stdin.bin")); !os.IsNotExist(err) {
+			t.Fatalf("expected no misleading stdin.bin when stdin_truncated=true")
+		}
+		if len(meta.Notes) == 0 {
+			t.Fatalf("expected explicit note in meta.json explaining truncated stdin sample")
 		}
 	})
 }

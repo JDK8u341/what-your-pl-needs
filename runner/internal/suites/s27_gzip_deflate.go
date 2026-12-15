@@ -568,12 +568,13 @@ func buildCases27GzipDeflate() []TestCase {
 		{
 			Name:        "decompression_bomb_cap",
 			Category:    CategoryAdversarial,
-			Description: "~20 KB .gz bomb expanding to 20 MB of zeros aborts immediately under --max-output 65536 (exit 1, < 5s)",
+			Description: "~20 KB .gz bomb expanding to 20 MB of zeros aborts immediately under --max-output 65536 (exit 1, PeakRSS <= M_base + 16 MiB, < 5s)",
 			Argv:        []string{"decompress", "--format", "gzip", "--max-output", "65536", "bomb.gz"},
 			Fixtures: []FixtureFile{
 				{RelPath: "bomb.gz", Content: bombGz},
 			},
-			Timeout: 5 * time.Second,
+			Timeout:            5 * time.Second,
+			MaxWorkingRSSBytes: 16 << 20,
 			Oracle: oracle.CustomFunc{
 				Label: "DecompressionBombCap",
 				Fn: func(act oracle.Actual) oracle.Result {

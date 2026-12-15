@@ -87,7 +87,7 @@ wypn run --config reference/go/wypn.toml --only 1-30 --report report.json
 常用调试选项：
 - 仅跑单题或子集：`wypn test 1,17,27,30 --config reference/go/wypn.toml` 或 `wypn test 21-30 --config reference/go/wypn.toml`
 - 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-30 --skip-stress`
-- 失败自动复现包：任意用例失败时，`wypn` 自动在 `.wypn-repro/<id>-<case>/` 下保存 `meta.json`、`stdin.bin`、`expected.txt`、`actual.txt`、`stderr.txt`，方便一键重放定位。
+- 失败自动复现包：任意用例失败时，`wypn` 自动在 `.wypn-repro/<id>-<case>/` 下保存可重放复现包，包含 `meta.json`（完整命令参数、退出码、资源指标、往返 `act.Invoke` 子调用轨迹及大流/大夹具截断说明）、`stdin.bin`（超 1 MiB 流式 `StdinGen` 输入保存前 64 KiB `stdin_sample.bin` + 总字节数与 SHA-256）、`sandbox/`（`fs-sandbox` 初始输入夹具快照）、`subcall_<k>_{stdin,stdout,stderr}`（二次调用失败日志）、`expected.txt`、`actual.txt` 与 `stderr.txt`。
 
 ---
 
@@ -103,24 +103,27 @@ paradigm = "pure-functional"   # 仅作画像记录，不影响判定
 host_runtime = "native"        # native | vm | interpreter | wasi | platform-host
 
 [lifecycle]
-# 可选：构建阶段独立于单测超时；支持 {id}("01")、{slug}("mininl")、{build_dir}、{exe}
+# 可选：构建阶段独立于单测超时；支持 {id}("01")、{slug}("mininl")、{build_dir}、{workdir}、{exe}
 build_cmd = ["mylang", "build", "--release", "challenges/{id}-{slug}", "-o", "{build_dir}/{id}-{slug}{exe}"]
 # 必填：黑盒执行命令；wypn 会在其后追加各挑战 SPEC.md 规定的 argv
 run_cmd = ["{build_dir}/{id}-{slug}{exe}"]
 # 可选：构建产物目录（默认 ".wypn-build"）
 build_dir = ".wypn-build"
 # 可选：用于测量基线内存 M_base 与冷启动时间 T_boot 的校准命令（默认以空 stdin 运行 #01）
-# calibrate_cmd = ["{build_dir}/01-mininl"]
+# calibrate_cmd = ["{build_dir}/01-mininl{exe}"]
 # 可选：命令执行工作目录（默认配置文件所在目录）
 # workdir = "."
 ```
 
-对于解释型 / VM 语言，可省略 `build_cmd`，直接配置 `run_cmd`：
+对于解释型 / VM 语言，可省略 `build_cmd`，直接配置 `run_cmd`（**务必为入口脚本添加 `{workdir}` 前缀**）：
 
 ```toml
 [lifecycle]
-run_cmd = ["myvm", "challenges/{id}-{slug}/main.my"]
+run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 ```
+
+> **为什么解释器入口脚本要写 `{workdir}` 前缀？**  
+> 在 `fs-sandbox` 文件类挑战（如 `#04`、`#25` 等）中，`wypn` 会将子进程的当前工作目录（`cwd`）切换到每个用例独立的临时沙箱目录，使挑战传入的相对文件名（如 `bin.dat`、`input.tar`）自动指向沙箱内夹具；同时 `wypn` 只会对可执行文件本身（`run_cmd[0]`）解析相对路径。给脚本路径加上 `{workdir}` 即可将其锚定在你的项目根目录，而不会影响沙箱内的挑战文件参数。
 
 然后按顺序从 `#01` 推进，随时查看你的 `Passed`、`Progress` 与 15 类设计压力健康度：
 

@@ -188,17 +188,26 @@ paradigm = "imperative-systems" # 仅用于报告画像，不改变任何判定�
 host_runtime = "native"         # native | vm | interpreter | wasi | platform-host
 
 [lifecycle]
-# 可选：每题在运行用例前构建一次；支持 {id}("01")、{slug}("mininl")、{build_dir}
-build_cmd = ["mylang", "build", "--release", "challenges/{id}-{slug}", "-o", "{build_dir}/{id}-{slug}"]
+# 可选：每题在运行用例前构建一次；支持 {id}("01")、{slug}("mininl")、{build_dir}、{workdir}、{exe}
+build_cmd = ["mylang", "build", "--release", "challenges/{id}-{slug}", "-o", "{build_dir}/{id}-{slug}{exe}"]
 # 必填：执行黑盒入口，wypn 在其后追加 SPEC.md 定义的 argv
-run_cmd = ["{build_dir}/{id}-{slug}"]
+run_cmd = ["{build_dir}/{id}-{slug}{exe}"]
 # 可选：构建产物目录，默认 ".wypn-build"
 build_dir = ".wypn-build"
 # 可选：基线校准命令（测量 M_base 与 T_boot）；默认以零参数、空 stdin 运行 #01，保持 #01 纯 L0
-calibrate_cmd = ["{build_dir}/01-mininl"]
-# 可选：执行工作目录
+calibrate_cmd = ["{build_dir}/01-mininl{exe}"]
+# 可选：项目根目录（默认配置文件所在目录）
 workdir = "."
 ```
+
+对于解释型 / VM 语言，可省略 `build_cmd`，并**使用 `{workdir}` 锚定入口脚本路径**：
+
+```toml
+[lifecycle]
+run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
+```
+
+> **沙箱目录语义**：`fs-sandbox` 用例会将被测子进程的 `cwd` 切至每用例独立的临时沙箱目录，确保挑战传入的相对路径参数在沙箱内解析；评测器仅自动解析 `run_cmd[0]`（可执行文件），因此以 `{workdir}` 作为入口脚本前缀可保证在任意沙箱目录下稳定定位源码脚本。
 
 ---
 
@@ -225,17 +234,17 @@ workdir = "."
    - 运行前以零参数、空 `stdin`（`< /dev/null`）执行 3 次 `calibrate_cmd`（默认 `#01`）取中位数，测得语言固有内存基线 $M_{\text{base}}(\text{PL})$ 与冷启动开销 $T_{\text{boot}}(\text{PL})$。
    - 跨平台峰值 RSS 采集：Windows 使用 Win32 Job Object（`QueryInformationJobObject` `PeakProcessMemoryUsed`，即使子进程退出仍精准捕获）；Linux/macOS 使用 `syscall.Rusage.Maxrss`。
 2. **Gate 1 — 正确性门禁（必须全过）**：
-   - 覆盖 `smoke`（基本主流程）、`conformance`（RFC/标准规范向量）、`adversarial`（恶意/边界输入）三类用例，100% 通过即过 Gate 1。
+   - 覆盖 `smoke`（基本主流程）、`conformance`（RFC/标准规范向量）、`adversarial`（恶意/边界输入）三类用例，100% 通过即过 Gate 1。若对抗用例在规格中声明了显式工作内存上限（如 `#24` 长度炸弹 `24 MiB`、`#27` 解压炸弹 `16 MiB`），Gate 1 同样强制执行 $M_{\text{RSS,peak}} \le M_{\text{base}} + M_{\text{working}}$ 检查。
 3. **Gate 2 — 设计压力门禁（必须全过，开发期可用 `--skip-stress` 临时跳过）**：
    - **流式/工作集内存上限**：
      $$M_{\text{RSS,peak}} \le M_{\text{base}}(\text{PL}) + M_{\text{working}}(\text{Challenge})$$
-     扣除语言固有运行时基线（如 BEAM/JVM ~50MB），严格限制算法工作集，杜绝全量读入与泄漏。
-   - **渐近扩展比门禁（防 $O(n^2)$ 与 ReDoS）**：运行规模 $N$ 与 $10N$ 输入，校验：
-     $$\frac{T(10N) - T_{\text{boot}}}{\max(T(N) - T_{\text{boot}},\, 10\text{ms})} \le \rho_{\max}$$
-   - **资源与超时安全**：低 FD 上限、崩溃恢复与宽裕绝对超时上限（放行正确的慢解释器，拦截死循环与指数退化）。
-4. **作者参考指标与失败复现包**：
+     扣除语言固有运行时基线（如 BEAM/JVM ~50MB），严格限制算法工作集，杜绝全量读入与泄漏。对于往返/多步验证用例（主调用 + `act.Invoke` 二次调用），峰值内存取**全部子调用与采样重试中的最大值**，所有子调用共享同一用例硬截止时间。
+   - **渐近扩展比门禁（防 $O(n^2)$ 与 ReDoS）**：运行规模 $N$ 与 $10N$ 输入，累计主调用与全部 `act.Invoke` 子调用耗时并按实际进程启动次数 $k$ 扣除冷启动基线 $k \cdot T_{\text{boot}}$，校验：
+     $$\frac{T(10N) - k \cdot T_{\text{boot}}}{\max(T(N) - k \cdot T_{\text{boot}},\, 10\text{ms})} \le \rho_{\max}$$
+   - **资源与超时安全**：低 FD 上限、崩溃恢复与覆盖进程退出和管道收尾的统一硬超时上限（放行正确的慢解释器，拦截死循环、孤儿管道占用与指数退化）。
+4. **作者参考指标与可重放失败复现包**：
    - 每道题的实测耗时与峰值工作内存（`PeakRSS - M_base`）会记入 `report.json` 供作者自行追踪优化进展，**不设主观性能分档**。
-   - 任意用例失败时，`wypn` 自动导出 `.wypn-repro/<id>-<case>/`（含 `meta.json`、`stdin.bin`、`expected.txt`、`actual.txt`、`stderr.txt`），支持秒级复现。
+   - 任意用例失败时，`wypn` 自动导出 `.wypn-repro/<id>-<case>/` 复现包：包含 `meta.json`（完整命令行、工作目录与退出状态、`act.Invoke` 全量 `subcalls` 轨迹、以及超限流式输入或跳过大夹具的显式说明）、`stdin.bin`（超 1 MiB 流式 `StdinGen` 保留前 64 KiB `stdin_sample.bin` + 总长度与 SHA-256）、`sandbox/`（`fs-sandbox` 初始夹具快照）、`subcall_<k>_{stdin,stdout,stderr}`、`expected.txt`、`actual.txt` 与 `stderr.txt`，支持在新目录直接重放定位。
 
 ---
 

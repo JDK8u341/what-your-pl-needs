@@ -462,6 +462,50 @@ func buildCases15JSONSchema() []TestCase {
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 2},
 		},
 		{
+			Name:        "numeric_bounds_beyond_f64_invalid",
+			Category:    CategoryAdversarial,
+			Description: "Exact decimal bounds reject 9007199254740993 and 1e400 against maximum 9007199254740992 (and -9007199254740993 against minimum)",
+			Argv:        []string{"--schema", "s.json"},
+			Fixtures: []FixtureFile{{
+				RelPath: "s.json",
+				Content: []byte(`{
+					"type": "object",
+					"properties": {
+						"a": {"maximum": 9007199254740992},
+						"b": {"maximum": 9007199254740992},
+						"c": {"minimum": -9007199254740992},
+						"d": {"exclusiveMaximum": 9007199254740993}
+					}
+				}`),
+			}},
+			Stdin: []byte(`{"a": 9007199254740993, "b": 1e400, "c": -9007199254740993, "d": 9007199254740993}`),
+			Oracle: schemaReportOracle(false, []schemaErrorExpect{
+				{InstanceLocation: "/a", KeywordLocPrefix: "#/properties/a/maximum", Keywords: []string{"maximum"}},
+				{InstanceLocation: "/b", KeywordLocPrefix: "#/properties/b/maximum", Keywords: []string{"maximum"}},
+				{InstanceLocation: "/c", KeywordLocPrefix: "#/properties/c/minimum", Keywords: []string{"minimum"}},
+				{InstanceLocation: "/d", KeywordLocPrefix: "#/properties/d/exclusiveMaximum", Keywords: []string{"exclusiveMaximum"}},
+			}),
+		},
+		{
+			Name:        "numeric_bounds_beyond_f64_valid",
+			Category:    CategoryAdversarial,
+			Description: "Exact decimal bounds accept exact boundary values 9007199254740992 and -9007199254740992",
+			Argv:        []string{"--schema", "s.json"},
+			Fixtures: []FixtureFile{{
+				RelPath: "s.json",
+				Content: []byte(`{
+					"type": "object",
+					"properties": {
+						"a": {"maximum": 9007199254740992},
+						"c": {"minimum": -9007199254740992},
+						"d": {"exclusiveMaximum": 9007199254740993}
+					}
+				}`),
+			}},
+			Stdin:  []byte(`{"a": 9007199254740992, "c": -9007199254740992, "d": 9007199254740992}`),
+			Oracle: oracle.CanonicalJSON{ExpectedJSON: `{"valid": true, "errors": []}`, WantExit: 0},
+		},
+		{
 			Name:        "stress_recursive_tree_1500",
 			Category:    CategoryStress,
 			Description: "1,500-deep recursive linked-list JSON validated against $defs/node pinpointing depth-1500 error",

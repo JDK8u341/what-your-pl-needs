@@ -318,12 +318,90 @@ func jsonNumbersEqual(a, b json.Number, floatTol float64) bool {
 			return math.Abs(fa-fb) <= floatTol
 		}
 	}
+	// Exact arbitrary-exponent decimal comparison (safe even for 1e9223372036854775808!).
+	if na, okA := canonicalizeJSONDecimal(string(a)); okA {
+		if nb, okB := canonicalizeJSONDecimal(string(b)); okB {
+			return na == nb
+		}
+	}
 	ra, okA := new(big.Rat).SetString(string(a))
 	rb, okB := new(big.Rat).SetString(string(b))
 	if okA && okB {
 		return ra.Cmp(rb) == 0
 	}
 	return string(a) == string(b)
+}
+
+// canonicalizeJSONDecimal normalizes a JSON number token to "<sign><digits>e<exp>"
+// with arbitrary-precision exponent via big.Int, avoiding big.Rat 10^exp blowup.
+func canonicalizeJSONDecimal(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	i := 0
+	neg := false
+	if s[i] == '-' {
+		neg = true
+		i++
+	} else if s[i] == '+' {
+		i++
+	}
+	intStart := i
+	for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	intPart := s[intStart:i]
+	if len(intPart) == 0 {
+		return "", false
+	}
+	fracPart := ""
+	if i < len(s) && s[i] == '.' {
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		fracPart = s[fracStart:i]
+		if len(fracPart) == 0 {
+			return "", false
+		}
+	}
+	exp := new(big.Int)
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		i++
+		expStr := s[i:]
+		if expStr == "" {
+			return "", false
+		}
+		if _, ok := exp.SetString(expStr, 10); !ok {
+			return "", false
+		}
+		i = len(s)
+	}
+	if i != len(s) {
+		return "", false
+	}
+
+	digits := intPart + fracPart
+	// Strip leading zeros.
+	digits = strings.TrimLeft(digits, "0")
+	if digits == "" {
+		return "0", true
+	}
+	// Adjust exponent by -len(fracPart)
+	if len(fracPart) > 0 {
+		exp.Sub(exp, big.NewInt(int64(len(fracPart))))
+	}
+	// Strip trailing zeros and add count to exponent.
+	trimmed := strings.TrimRight(digits, "0")
+	if dropped := len(digits) - len(trimmed); dropped > 0 {
+		exp.Add(exp, big.NewInt(int64(dropped)))
+	}
+	sign := ""
+	if neg {
+		sign = "-"
+	}
+	return sign + trimmed + "e" + exp.String(), true
 }
 
 // ExitAndNonEmptyStderr verifies error handling: expected exit code (or any non-zero if

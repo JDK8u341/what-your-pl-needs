@@ -228,3 +228,78 @@ func TestStage3ReferenceVectorsSelfCheck(t *testing.T) {
 		t.Fatalf("RFC 8439 §2.8.2 mismatch:\ngot:  %x\nwant: %s", aead282, want282)
 	}
 }
+
+// TestCBORStressVerifiersRejectBogusStreams verifies Issue #8:
+// Both verifyCanonicalCBORStream (encode --canonical) and verifyDecodedStressCBOR (decode)
+// MUST accept exact outputs and MUST reject header+zeroes, mid-stream value mutations,
+// wrong types, and trailing bytes.
+func TestCBORStressVerifiersRejectBogusStreams(t *testing.T) {
+	const n = 10
+
+	// 1. Canonical CBOR encode verifier
+	var validCBOR bytes.Buffer
+	if err := writeExpectedStressCBOR(&validCBOR, n); err != nil {
+		t.Fatalf("writeExpectedStressCBOR: %v", err)
+	}
+	verifyEnc := verifyCanonicalCBORStream(n)
+	if err := verifyEnc(bytes.NewReader(validCBOR.Bytes())); err != nil {
+		t.Fatalf("verifyCanonicalCBORStream rejected valid CBOR: %v", err)
+	}
+
+	// (a) Header + zeroes (the exact exploit reproduced in code review #8!)
+	headerPlusZeroes := append([]byte{0x99, 0x00, byte(n)}, make([]byte, n*15)...)
+	if err := verifyEnc(bytes.NewReader(headerPlusZeroes)); err == nil {
+		t.Fatal("verifyCanonicalCBORStream accepted valid array header + zeroes!")
+	}
+	// (b) Mid-stream value mutation (flip 1 byte inside element 5)
+	midMut := append([]byte(nil), validCBOR.Bytes()...)
+	midMut[len(midMut)/2] ^= 0x01
+	if err := verifyEnc(bytes.NewReader(midMut)); err == nil {
+		t.Fatal("verifyCanonicalCBORStream accepted mid-stream byte mutation!")
+	}
+	// (c) Wrong type (change bool true 0xf5 -> false 0xf4 in element 0)
+	wrongType := bytes.Replace(validCBOR.Bytes(), []byte{0xf5}, []byte{0xf4}, 1)
+	if err := verifyEnc(bytes.NewReader(wrongType)); err == nil {
+		t.Fatal("verifyCanonicalCBORStream accepted wrong CBOR type!")
+	}
+	// (d) Trailing byte appended
+	trailing := append(append([]byte(nil), validCBOR.Bytes()...), 0x00)
+	if err := verifyEnc(bytes.NewReader(trailing)); err == nil {
+		t.Fatal("verifyCanonicalCBORStream accepted trailing extra byte!")
+	}
+
+	// 2. CBOR decode verifier
+	var validJSON bytes.Buffer
+	validJSON.WriteString(`{"t":"array","v":[`)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			validJSON.WriteByte(',')
+		}
+		validJSON.WriteString(`{"t":"map","v":[[{"t":"text","v":"a"},{"t":"text","v":"v` + string(rune('0'+i)) + `"}],[{"t":"text","v":"z"},{"t":"uint","v":"` + string(rune('0'+i)) + `"}],[{"t":"text","v":"ok"},{"t":"bool","v":true}]]}`)
+	}
+	validJSON.WriteString("]}\n")
+
+	verifyDec := verifyDecodedStressCBOR(n)
+	if err := verifyDec(bytes.NewReader(validJSON.Bytes())); err != nil {
+		t.Fatalf("verifyDecodedStressCBOR rejected valid decoded JSON: %v", err)
+	}
+	// (a) Mid-stream value mutation ("v5" -> "v9")
+	decMidMut := strings.Replace(validJSON.String(), `"v5"`, `"v9"`, 1)
+	if err := verifyDec(strings.NewReader(decMidMut)); err == nil {
+		t.Fatal("verifyDecodedStressCBOR accepted mid-stream value mutation!")
+	}
+	// (b) Wrong type ("uint" -> "nint")
+	decWrongType := strings.Replace(validJSON.String(), `"uint"`, `"nint"`, 1)
+	if err := verifyDec(strings.NewReader(decWrongType)); err == nil {
+		t.Fatal("verifyDecodedStressCBOR accepted wrong CBOR tagged type!")
+	}
+	// (c) Wrong boolean value (true -> false)
+	decWrongBool := strings.Replace(validJSON.String(), `true`, `false`, 1)
+	if err := verifyDec(strings.NewReader(decWrongBool)); err == nil {
+		t.Fatal("verifyDecodedStressCBOR accepted wrong bool value!")
+	}
+	// (d) Trailing extra JSON token
+	if err := verifyDec(strings.NewReader(validJSON.String() + " 0\n")); err == nil {
+		t.Fatal("verifyDecodedStressCBOR accepted trailing JSON token!")
+	}
+}

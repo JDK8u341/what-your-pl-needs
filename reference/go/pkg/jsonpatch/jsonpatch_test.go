@@ -62,3 +62,51 @@ func TestRFC6901PointersAndRFC6902Atomicity(t *testing.T) {
 		t.Fatalf("diff roundtrip failed: err=%v", err)
 	}
 }
+
+func TestNumericEqualityOverflowExponents(t *testing.T) {
+	// Issue #7: overflowing int64 exponents must NOT collapse to 0.
+	docOne, _ := jsonx.Parse([]byte(`{"x":1,"z":0,"big":1e9223372036854775808,"hi":9007199254740992}`), jsonx.DefaultMaxDepth)
+
+	mustFail := []string{
+		`[{"op":"test","path":"/x","value":1e9223372036854775808}]`,
+		`[{"op":"test","path":"/x","value":1e-9223372036854775808}]`,
+		`[{"op":"test","path":"/big","value":1}]`,
+		`[{"op":"test","path":"/hi","value":9007199254740993}]`,
+	}
+	for _, p := range mustFail {
+		patch, err := jsonx.Parse([]byte(p), jsonx.DefaultMaxDepth)
+		if err != nil {
+			t.Fatalf("parse patch %s: %v", p, err)
+		}
+		if _, err := ApplyAtomic(docOne, patch); err == nil {
+			t.Fatalf("expected test op to fail for %s", p)
+		}
+	}
+
+	mustPass := []string{
+		`[{"op":"test","path":"/x","value":1.0},{"op":"test","path":"/x","value":1e0}]`,
+		`[{"op":"test","path":"/z","value":-0.0},{"op":"test","path":"/z","value":0e9223372036854775808}]`,
+		`[{"op":"test","path":"/big","value":10e9223372036854775807}]`,
+	}
+	for _, p := range mustPass {
+		patch, err := jsonx.Parse([]byte(p), jsonx.DefaultMaxDepth)
+		if err != nil {
+			t.Fatalf("parse patch %s: %v", p, err)
+		}
+		if _, err := ApplyAtomic(docOne, patch); err != nil {
+			t.Fatalf("expected test op to pass for %s, got %v", p, err)
+		}
+	}
+
+	// Diff must detect difference between 1 and 1e9223372036854775808.
+	a, _ := jsonx.Parse([]byte(`{"x":1}`), jsonx.DefaultMaxDepth)
+	b, _ := jsonx.Parse([]byte(`{"x":1e9223372036854775808}`), jsonx.DefaultMaxDepth)
+	diff := Diff(a, b)
+	if len(diff.Arr) != 1 {
+		t.Fatalf("expected 1 diff op between 1 and 1e9223372036854775808, got %d", len(diff.Arr))
+	}
+	res, err := ApplyAtomic(a, diff)
+	if err != nil || !DeepEqual(res, b) {
+		t.Fatalf("diff roundtrip failed: err=%v", err)
+	}
+}

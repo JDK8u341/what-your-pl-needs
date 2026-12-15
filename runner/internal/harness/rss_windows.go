@@ -288,9 +288,17 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	}()
 
 	// Drain stdout concurrently.
-	var stdoutBuf bytes.Buffer
-	stdoutErrCh := make(chan error, 1)
+	var closeStdoutROnce sync.Once
+	closeStdoutR := func() {
+		closeStdoutROnce.Do(func() { _ = stdoutR.Close() })
+	}
+	type stdoutResult struct {
+		data []byte
+		err  error
+	}
+	stdoutCh := make(chan stdoutResult, 1)
 	go func() {
+		var stdoutBuf bytes.Buffer
 		var rerr error
 		if spec.StdoutConsumer != nil {
 			rerr = spec.StdoutConsumer(stdoutR)
@@ -299,20 +307,36 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		} else {
 			_, rerr = io.Copy(&stdoutBuf, stdoutR)
 		}
-		_ = stdoutR.Close()
-		stdoutErrCh <- rerr
+		closeStdoutR()
+		stdoutCh <- stdoutResult{data: stdoutBuf.Bytes(), err: rerr}
 	}()
 
 	// Drain stderr concurrently.
-	var stderrBuf bytes.Buffer
-	stderrDone := make(chan struct{})
+	var closeStderrROnce sync.Once
+	closeStderrR := func() {
+		closeStderrROnce.Do(func() { _ = stderrR.Close() })
+	}
+	stderrCh := make(chan []byte, 1)
 	go func() {
+		var stderrBuf bytes.Buffer
 		_, _ = io.Copy(&stderrBuf, stderrR)
-		_ = stderrR.Close()
-		close(stderrDone)
+		closeStderrR()
+		stderrCh <- stderrBuf.Bytes()
 	}()
 
-	// Wait for child exit or context timeout.
+	// Aggregate pipe-drain completion so both process exit and pipe EOF share ONE deadline.
+	var (
+		drainedStdout stdoutResult
+		drainedStderr []byte
+	)
+	pipesDone := make(chan struct{})
+	go func() {
+		drainedStdout = <-stdoutCh
+		drainedStderr = <-stderrCh
+		close(pipesDone)
+	}()
+
+	// Wait for child exit.
 	waitDone := make(chan error, 1)
 	go func() {
 		_, werr := syscall.WaitForSingleObject(pi.Process, syscall.INFINITE)
@@ -320,28 +344,77 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	}()
 
 	var res ProcessResult
-	select {
-	case <-waitDone:
-		res.Duration = time.Since(start)
-	case <-ctx.Done():
-		res.TimedOut = true
-		res.Duration = time.Since(start)
-		if jobHandle != 0 {
-			_, _, _ = procTerminateJobObject.Call(uintptr(jobHandle), 1)
+	procExited := false
+	pipesDrained := false
+	pipesClean := false
+
+	for !procExited || !pipesDrained {
+		var wCh <-chan error
+		if !procExited {
+			wCh = waitDone
 		}
-		_ = syscall.TerminateProcess(pi.Process, 1)
-		// Wait briefly for kernel process teardown so handles & pipes close cleanly.
+		var pCh <-chan struct{}
+		if !pipesDrained {
+			pCh = pipesDone
+		}
 		select {
-		case <-waitDone:
-		case <-time.After(2 * time.Second):
+		case <-wCh:
+			procExited = true
+			// Once the primary process exits, close stdin so a stdin writer cannot block if unread.
+			closeStdin()
+		case <-pCh:
+			pipesDrained = true
+			pipesClean = true
+		case <-ctx.Done():
+			res.TimedOut = true
+			if jobHandle != 0 {
+				_, _, _ = procTerminateJobObject.Call(uintptr(jobHandle), 1)
+			}
+			_ = syscall.TerminateProcess(pi.Process, 1)
+			closeStdin()
+
+			// Bounded teardown wait for kernel to terminate the job tree and close descendant write pipes.
+			drainTimer := time.NewTimer(2 * time.Second)
+			for !procExited || !pipesDrained {
+				var dwCh <-chan error
+				if !procExited {
+					dwCh = waitDone
+				}
+				var dpCh <-chan struct{}
+				if !pipesDrained {
+					dpCh = pipesDone
+				}
+				select {
+				case <-dwCh:
+					procExited = true
+				case <-dpCh:
+					pipesDrained = true
+					pipesClean = true
+				case <-drainTimer.C:
+					// Last-resort pipe close if an escaped descendant outside the Job still holds a handle.
+					closeStdoutR()
+					closeStderrR()
+					procExited = true
+					pipesDrained = true
+				}
+			}
+			drainTimer.Stop()
 		}
 	}
+	res.Duration = time.Since(start)
 
-	// Ensure stdin writer cannot hang if child exited without reading all stdin.
+	// Ensure stdin writer cannot hang return.
 	closeStdin()
-	res.StdoutErr = <-stdoutErrCh
-	<-stderrDone
-	res.StdinWriteErr = <-stdinErrCh
+	select {
+	case res.StdinWriteErr = <-stdinErrCh:
+	case <-time.After(500 * time.Millisecond):
+	}
+
+	if pipesClean {
+		res.Stdout = drainedStdout.data
+		res.StdoutErr = drainedStdout.err
+		res.Stderr = drainedStderr
+	}
 
 	var exitCode uint32
 	if err := syscall.GetExitCodeProcess(pi.Process, &exitCode); err == nil {
@@ -352,8 +425,6 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 
 	// Query true Peak RSS BEFORE pi.Process and jobHandle are closed!
 	res.PeakRSSBytes = queryWindowsPeakRSS(pi.Process, jobHandle)
-	res.Stdout = stdoutBuf.Bytes()
-	res.Stderr = stderrBuf.Bytes()
 	return res
 }
 

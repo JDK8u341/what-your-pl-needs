@@ -1,13 +1,18 @@
 package harness
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
 	"maps"
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/config"
@@ -80,6 +85,7 @@ type CaseResult struct {
 	Duration        time.Duration       `json:"-"`
 	PeakRSSBytes    uint64              `json:"peak_rss_bytes"`
 	WorkingRSSBytes uint64              `json:"working_rss_bytes"`
+	InvocationCount int                 `json:"invocation_count,omitempty"`
 	ScalingRatio    float64             `json:"scaling_ratio,omitempty"`
 	SmallDurationMS float64             `json:"small_duration_ms,omitempty"`
 	Message         string              `json:"message,omitempty"`
@@ -400,6 +406,140 @@ func (r *Runner) RunSuite(ctx context.Context, s suites.ChallengeSuite, baseline
 	return cr
 }
 
+// stdinStreamCapturer tees a StdinGen stream in bounded memory so failing cases
+// record either the full stream (<= 1 MiB) or a 64 KiB sample + exact length & SHA-256.
+type stdinStreamCapturer struct {
+	mu        sync.Mutex
+	h         hash.Hash
+	total     int64
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func newStdinStreamCapturer() *stdinStreamCapturer {
+	return &stdinStreamCapturer{h: sha256.New()}
+}
+
+func (c *stdinStreamCapturer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, _ = c.h.Write(p)
+	c.total += int64(len(p))
+	if !c.truncated {
+		if c.buf.Len()+len(p) <= maxReproStreamFullBytes {
+			_, _ = c.buf.Write(p)
+		} else {
+			// Retain only the first 64 KiB head sample once total exceeds 1 MiB.
+			rem := maxReproStreamSampleBytes - c.buf.Len()
+			if rem > 0 {
+				take := rem
+				if take > len(p) {
+					take = len(p)
+				}
+				_, _ = c.buf.Write(p[:take])
+			} else if c.buf.Len() > maxReproStreamSampleBytes {
+				head := append([]byte(nil), c.buf.Bytes()[:maxReproStreamSampleBytes]...)
+				c.buf.Reset()
+				_, _ = c.buf.Write(head)
+			}
+			c.truncated = true
+		}
+	}
+	return len(p), nil
+}
+
+func (c *stdinStreamCapturer) snapshot() (data []byte, total int64, shaHex string, truncated bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := append([]byte(nil), c.buf.Bytes()...)
+	return cp, c.total, hex.EncodeToString(c.h.Sum(nil)), c.truncated
+}
+
+// caseRunArtifacts retains execution details for complete replayable repro bundle generation.
+type caseRunArtifacts struct {
+	tc               suites.TestCase
+	argv             []string
+	procRes          ProcessResult
+	subcalls         []ReproSubcall
+	stdinCap         *stdinStreamCapturer
+	expectedText     string
+	actualBytes      []byte
+	failedInvocation string
+}
+
+func (r *Runner) writeCaseRepro(s suites.ChallengeSuite, caseName string, cr CaseResult, art caseRunArtifacts) string {
+	if r.Options.ReproDir == "" {
+		return ""
+	}
+	meta := ReproMeta{
+		ChallengeID:      s.ID,
+		Slug:             s.Slug,
+		CaseName:         caseName,
+		Category:         string(art.tc.Category),
+		Gate:             cr.Gate,
+		Command:          art.argv,
+		EnvOverrides:     art.tc.Env,
+		UnsetEnv:         art.tc.UnsetEnv,
+		ExitCode:         cr.ExitCode,
+		DurationMS:       cr.DurationMS,
+		PeakRSSBytes:     cr.PeakRSSBytes,
+		TimedOut:         cr.TimedOut,
+		Oracle:           cr.Oracle,
+		FailureReason:    cr.Message,
+		InvocationCount:  cr.InvocationCount,
+		FailedInvocation: art.failedInvocation,
+		StdinStreamed:    art.tc.StdinGen != nil,
+	}
+
+	bundle := ReproBundle{
+		Meta:            meta,
+		Expected:        art.expectedText,
+		Actual:          art.actualBytes,
+		Stderr:          art.procRes.Stderr,
+		UsesSandbox:     art.tc.UsesSandbox(),
+		SandboxFixtures: art.tc.Fixtures,
+		SandboxSetupFS:  art.tc.SetupFS,
+		Subcalls:        art.subcalls,
+	}
+
+	if art.stdinCap != nil {
+		data, total, shaHex, truncated := art.stdinCap.snapshot()
+		// If the child exited early (broken pipe) before draining StdinGen, regenerate the
+		// full deterministic stream directly into a fresh bounded capturer so the repro bundle
+		// still carries the complete input (or 64 KiB sample + exact full SHA-256).
+		if art.tc.StdinGen != nil && (art.procRes.StdinWriteErr != nil || total == 0) {
+			freshCap := newStdinStreamCapturer()
+			if err := art.tc.StdinGen(freshCap); err == nil {
+				fData, fTotal, fSHA, fTrunc := freshCap.snapshot()
+				if fTotal > total {
+					data, total, shaHex, truncated = fData, fTotal, fSHA, fTrunc
+				}
+			}
+		}
+		bundle.Meta.StdinBytes = total
+		bundle.Meta.StdinSHA256 = shaHex
+		bundle.Meta.StdinTruncated = truncated
+		if truncated {
+			bundle.StdinSample = data
+		} else {
+			bundle.Stdin = data
+		}
+	} else {
+		bundle.Stdin = art.tc.Stdin
+		bundle.Meta.StdinBytes = int64(len(art.tc.Stdin))
+		if len(art.tc.Stdin) > 0 {
+			sum := sha256.Sum256(art.tc.Stdin)
+			bundle.Meta.StdinSHA256 = hex.EncodeToString(sum[:])
+		}
+	}
+
+	reproDir, err := WriteReproBundle(r.Options.ReproDir, bundle)
+	if err != nil {
+		return ""
+	}
+	return reproDir
+}
+
 func (r *Runner) runSingleCase(
 	ctx context.Context,
 	s suites.ChallengeSuite,
@@ -407,13 +547,36 @@ func (r *Runner) runSingleCase(
 	tc suites.TestCase,
 	baseline Baseline,
 ) CaseResult {
+	cr, _ := r.runSingleCaseInternal(ctx, s, baseCmd, tc, baseline, true)
+	return cr
+}
+
+func (r *Runner) runSingleCaseInternal(
+	ctx context.Context,
+	s suites.ChallengeSuite,
+	baseCmd []string,
+	tc suites.TestCase,
+	baseline Baseline,
+	writeReproOnFail bool,
+) (CaseResult, caseRunArtifacts) {
 	cr := CaseResult{
-		Name:     tc.Name,
-		Category: tc.Category,
-		Gate:     tc.Category.Gate(),
+		Name:            tc.Name,
+		Category:        tc.Category,
+		Gate:            tc.Category.Gate(),
+		InvocationCount: 1,
 	}
 	if tc.Oracle != nil {
 		cr.Oracle = tc.Oracle.Name()
+	}
+
+	argv := make([]string, 0, len(baseCmd)+len(tc.Argv))
+	argv = append(argv, baseCmd...)
+	argv = append(argv, tc.Argv...)
+
+	art := caseRunArtifacts{
+		tc:               tc,
+		argv:             argv,
+		failedInvocation: "primary",
 	}
 
 	workDir := r.Config.ResolvedWorkDir()
@@ -422,15 +585,11 @@ func (r *Runner) runSingleCase(
 		if err != nil {
 			cr.Passed = false
 			cr.Message = fmt.Sprintf("sandbox setup failed: %v", err)
-			return cr
+			return cr, art
 		}
 		defer cleanup()
 		workDir = dir
 	}
-
-	argv := make([]string, 0, len(baseCmd)+len(tc.Argv))
-	argv = append(argv, baseCmd...)
-	argv = append(argv, tc.Argv...)
 
 	env := mergeEnv(r.Config.Env, tc.Env)
 	timeout := tc.Timeout
@@ -442,6 +601,19 @@ func (r *Runner) runSingleCase(
 		}
 	}
 
+	// One shared case deadline covers primary execution AND every secondary act.Invoke sub-call.
+	caseDeadline := time.Now().Add(timeout)
+
+	var stdinGen func(w io.Writer) error
+	if tc.StdinGen != nil {
+		capWriter := newStdinStreamCapturer()
+		art.stdinCap = capWriter
+		origGen := tc.StdinGen
+		stdinGen = func(w io.Writer) error {
+			return origGen(io.MultiWriter(w, capWriter))
+		}
+	}
+
 	procRes := RunProcess(ctx, ProcessSpec{
 		Argv:           argv,
 		CommandBaseDir: r.Config.ResolvedWorkDir(),
@@ -449,10 +621,11 @@ func (r *Runner) runSingleCase(
 		Env:            env,
 		UnsetEnv:       tc.UnsetEnv,
 		Stdin:          tc.Stdin,
-		StdinGen:       tc.StdinGen,
+		StdinGen:       stdinGen,
 		StdoutConsumer: tc.StdoutConsumer,
 		Timeout:        timeout,
 	})
+	art.procRes = procRes
 
 	cr.ExitCode = procRes.ExitCode
 	cr.TimedOut = procRes.TimedOut
@@ -463,6 +636,9 @@ func (r *Runner) runSingleCase(
 
 	var expectedText string
 	var actualBytes []byte
+	var subcalls []ReproSubcall
+	anySubTimedOut := false
+	firstTimedOutSubIdx := 0
 
 	switch {
 	case procRes.StartErr != nil:
@@ -482,6 +658,24 @@ func (r *Runner) runSingleCase(
 			fullArgv := make([]string, 0, len(baseCmd)+len(subArgv))
 			fullArgv = append(fullArgv, baseCmd...)
 			fullArgv = append(fullArgv, subArgv...)
+
+			subIdx := len(subcalls) + 1
+			rem := time.Until(caseDeadline)
+			if rem <= 0 {
+				anySubTimedOut = true
+				if firstTimedOutSubIdx == 0 {
+					firstTimedOutSubIdx = subIdx
+				}
+				subcalls = append(subcalls, ReproSubcall{
+					Index:    subIdx,
+					Command:  fullArgv,
+					ExitCode: -1,
+					TimedOut: true,
+					Stdin:    append([]byte(nil), subStdin...),
+				})
+				return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d exceeded shared case timeout (%s)", subIdx, timeout)
+			}
+
 			subRes := RunProcess(ctx, ProcessSpec{
 				Argv:           fullArgv,
 				CommandBaseDir: r.Config.ResolvedWorkDir(),
@@ -489,13 +683,34 @@ func (r *Runner) runSingleCase(
 				Env:            env,
 				UnsetEnv:       tc.UnsetEnv,
 				Stdin:          subStdin,
-				Timeout:        timeout,
+				Timeout:        rem,
 			})
+
+			rec := ReproSubcall{
+				Index:        subIdx,
+				Command:      fullArgv,
+				ExitCode:     subRes.ExitCode,
+				Duration:     subRes.Duration,
+				PeakRSSBytes: subRes.PeakRSSBytes,
+				TimedOut:     subRes.TimedOut,
+				Stdin:        append([]byte(nil), subStdin...),
+				Stdout:       subRes.Stdout,
+				Stderr:       subRes.Stderr,
+			}
+			if subRes.StartErr != nil {
+				rec.StartErr = subRes.StartErr.Error()
+			}
+			subcalls = append(subcalls, rec)
+
 			if subRes.StartErr != nil {
 				return oracle.Actual{}, subRes.StartErr
 			}
 			if subRes.TimedOut {
-				return oracle.Actual{}, fmt.Errorf("round-trip invocation timed out after %s", timeout)
+				anySubTimedOut = true
+				if firstTimedOutSubIdx == 0 {
+					firstTimedOutSubIdx = subIdx
+				}
+				return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d timed out (shared case timeout %s)", subIdx, timeout)
 			}
 			return oracle.Actual{
 				Stdout:   subRes.Stdout,
@@ -532,33 +747,59 @@ func (r *Runner) runSingleCase(
 		}
 	}
 
-	if !cr.Passed && r.Options.ReproDir != "" {
-		reproDir, err := WriteReproBundle(r.Options.ReproDir, ReproBundle{
-			Meta: ReproMeta{
-				ChallengeID:   s.ID,
-				Slug:          s.Slug,
-				CaseName:      tc.Name,
-				Category:      string(tc.Category),
-				Gate:          cr.Gate,
-				Command:       argv,
-				EnvOverrides:  tc.Env,
-				UnsetEnv:      tc.UnsetEnv,
-				ExitCode:      procRes.ExitCode,
-				DurationMS:    cr.DurationMS,
-				PeakRSSBytes:  procRes.PeakRSSBytes,
-				TimedOut:      procRes.TimedOut,
-				Oracle:        cr.Oracle,
-				FailureReason: cr.Message,
-				StdinStreamed: tc.StdinGen != nil,
-			},
-			Stdin:    tc.Stdin,
-			Expected: expectedText,
-			Actual:   actualBytes,
-			Stderr:   procRes.Stderr,
-		})
-		if err == nil {
-			cr.ReproDir = reproDir
+	// Aggregate metrics across primary + all secondary act.Invoke sub-calls:
+	//   PeakRSSBytes    = max(primary, all subcalls)
+	//   Duration        = sum(primary, all subcalls)
+	//   InvocationCount = 1 + len(subcalls)
+	//   TimedOut        = primary.TimedOut || any(subcall.TimedOut)
+	if len(subcalls) > 0 {
+		totalDur := procRes.Duration
+		maxPeak := procRes.PeakRSSBytes
+		for _, sc := range subcalls {
+			totalDur += sc.Duration
+			if sc.PeakRSSBytes > maxPeak {
+				maxPeak = sc.PeakRSSBytes
+			}
 		}
+		cr.Duration = totalDur
+		cr.DurationMS = durationMS(totalDur)
+		cr.PeakRSSBytes = maxPeak
+		cr.WorkingRSSBytes = workingRSS(maxPeak, baseline.MBaseBytes)
+		cr.InvocationCount = 1 + len(subcalls)
+		if anySubTimedOut {
+			cr.TimedOut = true
+			cr.Passed = false
+			if cr.Message == "" || cr.Message == "ok" {
+				cr.Message = fmt.Sprintf("subcall_%d timed out (shared case timeout %s)", firstTimedOutSubIdx, timeout)
+			}
+			art.failedInvocation = fmt.Sprintf("subcall_%d", firstTimedOutSubIdx)
+		} else if !cr.Passed {
+			art.failedInvocation = fmt.Sprintf("subcall_%d", len(subcalls))
+		}
+	}
+
+	// Enforce spec-declared working RSS ceiling uniformly on Gate 1 cases (Gate 2 enforces after all scaling samples/retries).
+	if tc.Category.Gate() == 1 {
+		if limitWorking := tc.EffectiveMaxWorkingRSSBytes(); limitWorking > 0 {
+			limit := baseline.MBaseBytes + limitWorking
+			if cr.PeakRSSBytes > limit {
+				rssMsg := formatRSSFailure(cr.PeakRSSBytes, cr.WorkingRSSBytes, limit, baseline.MBaseBytes, limitWorking)
+				cr.Passed = false
+				if cr.Message == "" || cr.Message == "ok" {
+					cr.Message = rssMsg
+				} else {
+					cr.Message = cr.Message + "; " + rssMsg
+				}
+			}
+		}
+	}
+
+	art.subcalls = subcalls
+	art.expectedText = expectedText
+	art.actualBytes = actualBytes
+
+	if !cr.Passed && writeReproOnFail && r.Options.ReproDir != "" {
+		cr.ReproDir = r.writeCaseRepro(s, tc.Name, cr, art)
 	}
 
 	if r.Options.Verbose {
@@ -571,7 +812,18 @@ func (r *Runner) runSingleCase(
 			float64(cr.PeakRSSBytes)/(1024*1024), cr.Message)
 	}
 
-	return cr
+	return cr, art
+}
+
+func formatRSSFailure(peak, working, limit, mBase, maxWorking uint64) string {
+	return fmt.Sprintf(
+		"peak RSS exceeded ceiling: got %.2f MiB (working %.2f MiB), limit %.2f MiB (M_base %.2f MiB + M_working %.2f MiB)",
+		bytesToMiB(peak),
+		bytesToMiB(working),
+		bytesToMiB(limit),
+		bytesToMiB(mBase),
+		bytesToMiB(maxWorking),
+	)
 }
 
 func (r *Runner) runStressCase(
@@ -582,6 +834,9 @@ func (r *Runner) runStressCase(
 	baseline Baseline,
 ) CaseResult {
 	var smallDur time.Duration
+	smallInvCount := 1
+	var maxPeakRSS uint64
+	var rssPeakArt *caseRunArtifacts
 	hasScaling := tc.Stress != nil && tc.Stress.Scaling != nil
 
 	var smallTC suites.TestCase
@@ -611,43 +866,44 @@ func (r *Runner) runStressCase(
 		if smallTC.UnsetEnv == nil {
 			smallTC.UnsetEnv = tc.UnsetEnv
 		}
-		smallRes := r.runSingleCase(ctx, s, baseCmd, smallTC, baseline)
+		smallRes, smallArt := r.runSingleCaseInternal(ctx, s, baseCmd, smallTC, baseline, false)
 		if !smallRes.Passed {
 			smallRes.Name = tc.Name
 			smallRes.Message = fmt.Sprintf("scaling baseline (N) failed: %s", smallRes.Message)
+			smallRes.ReproDir = r.writeCaseRepro(s, tc.Name, smallRes, smallArt)
 			return smallRes
 		}
 		smallDur = smallRes.Duration
+		smallInvCount = smallRes.InvocationCount
+		if smallRes.PeakRSSBytes > maxPeakRSS {
+			maxPeakRSS = smallRes.PeakRSSBytes
+			cp := smallArt
+			rssPeakArt = &cp
+		}
 	}
 
 	// Run main (10N or primary stress) case and verify correctness + timeout first.
-	res := r.runSingleCase(ctx, s, baseCmd, tc, baseline)
+	res, mainArt := r.runSingleCaseInternal(ctx, s, baseCmd, tc, baseline, true)
 	if !res.Passed {
 		return res
 	}
+	if res.PeakRSSBytes > maxPeakRSS {
+		maxPeakRSS = res.PeakRSSBytes
+		cp := mainArt
+		rssPeakArt = &cp
+	}
 
-	if tc.Stress == nil {
+	limitWorking := tc.EffectiveMaxWorkingRSSBytes()
+	if tc.Stress == nil && limitWorking == 0 {
 		return res
 	}
 
 	var failures []string
 
-	// Gate 2a: Peak RSS ceiling: PeakRSS <= M_base + M_working.
-	if tc.Stress.MaxWorkingRSSBytes > 0 {
-		limit := baseline.MBaseBytes + tc.Stress.MaxWorkingRSSBytes
-		if res.PeakRSSBytes > limit {
-			failures = append(failures, fmt.Sprintf(
-				"peak RSS exceeded ceiling: got %.2f MiB (working %.2f MiB), limit %.2f MiB (M_base %.2f MiB + M_working %.2f MiB)",
-				bytesToMiB(res.PeakRSSBytes),
-				bytesToMiB(res.WorkingRSSBytes),
-				bytesToMiB(limit),
-				bytesToMiB(baseline.MBaseBytes),
-				bytesToMiB(tc.Stress.MaxWorkingRSSBytes),
-			))
-		}
-	}
-
-	// Gate 2b: Asymptotic Scaling Ratio: (T(10N) - T_boot) / max(T(N) - T_boot, minBase) <= rho_max.
+	// Gate 2a: Asymptotic Scaling Ratio:
+	//   (T(10N) - Inv(10N)*T_boot) / max(T(N) - Inv(N)*T_boot, minBase) <= rho_max.
+	// Run all scaling samples & retries BEFORE enforcing the Peak RSS ceiling so any RSS spike
+	// during retries is also caught!
 	if hasScaling {
 		sc := tc.Stress.Scaling
 		minBase := sc.MinBaseDuration
@@ -656,7 +912,8 @@ func (r *Runner) runStressCase(
 		}
 		effSmall := smallDur
 		effLarge := res.Duration
-		ratio := ComputeScalingRatio(effSmall, effLarge, baseline.TBoot, minBase)
+		largeInvCount := res.InvocationCount
+		ratio := ComputeScalingRatioWithInvocations(effSmall, smallInvCount, effLarge, largeInvCount, baseline.TBoot, minBase)
 
 		// De-flake against single-shot OS/scheduler jitter: if the first pair exceeds MaxRatio
 		// and completed quickly (< 5s combined), sample 2 more (N, 10N) pairs and evaluate on medians.
@@ -665,13 +922,19 @@ func (r *Runner) runStressCase(
 			largeSamples := []time.Duration{effLarge}
 			retryFailed := false
 			for attempt := 0; attempt < 2; attempt++ {
-				sRes := r.runSingleCase(ctx, s, baseCmd, smallTC, baseline)
+				sRes, sArt := r.runSingleCaseInternal(ctx, s, baseCmd, smallTC, baseline, false)
 				if !sRes.Passed {
 					sRes.Name = tc.Name
 					sRes.Message = fmt.Sprintf("scaling baseline (N) failed on retry %d: %s", attempt+2, sRes.Message)
+					sRes.ReproDir = r.writeCaseRepro(s, tc.Name, sRes, sArt)
 					return sRes
 				}
-				lRes := r.runSingleCase(ctx, s, baseCmd, tc, baseline)
+				if sRes.PeakRSSBytes > maxPeakRSS {
+					maxPeakRSS = sRes.PeakRSSBytes
+					cp := sArt
+					rssPeakArt = &cp
+				}
+				lRes, lArt := r.runSingleCaseInternal(ctx, s, baseCmd, tc, baseline, true)
 				if !lRes.Passed {
 					retryFailed = true
 					res = lRes
@@ -679,10 +942,12 @@ func (r *Runner) runStressCase(
 				}
 				smallSamples = append(smallSamples, sRes.Duration)
 				largeSamples = append(largeSamples, lRes.Duration)
-				if lRes.PeakRSSBytes > res.PeakRSSBytes {
-					res.PeakRSSBytes = lRes.PeakRSSBytes
-					res.WorkingRSSBytes = lRes.WorkingRSSBytes
+				if lRes.PeakRSSBytes > maxPeakRSS {
+					maxPeakRSS = lRes.PeakRSSBytes
+					cp := lArt
+					rssPeakArt = &cp
 				}
+				mainArt = lArt
 			}
 			if retryFailed {
 				return res
@@ -691,7 +956,7 @@ func (r *Runner) runStressCase(
 			effLarge = medianDuration(largeSamples)
 			res.Duration = effLarge
 			res.DurationMS = durationMS(effLarge)
-			ratio = ComputeScalingRatio(effSmall, effLarge, baseline.TBoot, minBase)
+			ratio = ComputeScalingRatioWithInvocations(effSmall, smallInvCount, effLarge, largeInvCount, baseline.TBoot, minBase)
 		}
 
 		smallDur = effSmall
@@ -699,14 +964,28 @@ func (r *Runner) runStressCase(
 		res.ScalingRatio = ratio
 		if sc.MaxRatio > 0 && ratio > sc.MaxRatio {
 			failures = append(failures, fmt.Sprintf(
-				"scaling ratio exceeded limit: ratio=%.2f > rho_max=%.2f (T(N)=%.1fms, T(10N)=%.1fms, T_boot=%.1fms)",
-				ratio, sc.MaxRatio, durationMS(effSmall), res.DurationMS, baseline.TBootMS,
+				"scaling ratio exceeded limit: ratio=%.2f > rho_max=%.2f (T(N)=%.1fms, T(10N)=%.1fms, T_boot=%.1fms, inv=%d/%d)",
+				ratio, sc.MaxRatio, durationMS(effSmall), res.DurationMS, baseline.TBootMS, smallInvCount, largeInvCount,
 			))
 		}
 	}
 
+	// Update PeakRSS / WorkingRSS to the maximum seen across ALL primary, subcall, small, and retry runs.
+	res.PeakRSSBytes = maxPeakRSS
+	res.WorkingRSSBytes = workingRSS(maxPeakRSS, baseline.MBaseBytes)
+
+	// Gate 2b: Peak RSS ceiling: PeakRSS <= M_base + M_working (checked AFTER all sampling & retries!).
+	rssExceeded := false
+	if limitWorking > 0 {
+		limit := baseline.MBaseBytes + limitWorking
+		if res.PeakRSSBytes > limit {
+			rssExceeded = true
+			failures = append(failures, formatRSSFailure(res.PeakRSSBytes, res.WorkingRSSBytes, limit, baseline.MBaseBytes, limitWorking))
+		}
+	}
+
 	// Gate 2c: Optional custom stress check.
-	if tc.Stress.Check != nil {
+	if tc.Stress != nil && tc.Stress.Check != nil {
 		metrics := StressMetricsFromResult(res, smallDur, baseline)
 		if err := tc.Stress.Check(metrics); err != nil {
 			failures = append(failures, err.Error())
@@ -716,34 +995,13 @@ func (r *Runner) runStressCase(
 	if len(failures) > 0 {
 		res.Passed = false
 		res.Message = strings.Join(failures, "; ")
-		if r.Options.ReproDir != "" {
-			argv := append(append([]string(nil), baseCmd...), tc.Argv...)
-			reproDir, err := WriteReproBundle(r.Options.ReproDir, ReproBundle{
-				Meta: ReproMeta{
-					ChallengeID:   s.ID,
-					Slug:          s.Slug,
-					CaseName:      tc.Name,
-					Category:      string(tc.Category),
-					Gate:          2,
-					Command:       argv,
-					EnvOverrides:  tc.Env,
-					UnsetEnv:      tc.UnsetEnv,
-					ExitCode:      res.ExitCode,
-					DurationMS:    res.DurationMS,
-					PeakRSSBytes:  res.PeakRSSBytes,
-					TimedOut:      res.TimedOut,
-					Oracle:        res.Oracle,
-					FailureReason: res.Message,
-					StdinStreamed: tc.StdinGen != nil,
-				},
-				Stdin:    tc.Stdin,
-				Expected: "Pass Gate 2 design-pressure thresholds",
-				Actual:   []byte(res.Message + "\n"),
-			})
-			if err == nil {
-				res.ReproDir = reproDir
-			}
+		reproArt := mainArt
+		if rssExceeded && rssPeakArt != nil {
+			reproArt = *rssPeakArt
 		}
+		reproArt.expectedText = "Pass Gate 2 design-pressure thresholds"
+		reproArt.actualBytes = []byte(res.Message + "\n")
+		res.ReproDir = r.writeCaseRepro(s, tc.Name, res, reproArt)
 	}
 
 	return res
@@ -751,14 +1009,29 @@ func (r *Runner) runStressCase(
 
 // ComputeScalingRatio computes (T(10N) - T_boot) / max(T(N) - T_boot, minBase).
 func ComputeScalingRatio(tSmall, tLarge, tBoot, minBase time.Duration) float64 {
+	return ComputeScalingRatioWithInvocations(tSmall, 1, tLarge, 1, tBoot, minBase)
+}
+
+// ComputeScalingRatioWithInvocations computes:
+//
+//	(T(10N) - invLarge*T_boot) / max(T(N) - invSmall*T_boot, minBase)
+//
+// so compound round-trip workloads (e.g., seal + open) subtract cold-start overhead cleanly per process launch.
+func ComputeScalingRatioWithInvocations(tSmall time.Duration, invSmall int, tLarge time.Duration, invLarge int, tBoot, minBase time.Duration) float64 {
 	if minBase <= 0 {
 		minBase = DefaultScalingMinBase
 	}
-	num := tLarge - tBoot
+	if invSmall < 1 {
+		invSmall = 1
+	}
+	if invLarge < 1 {
+		invLarge = 1
+	}
+	num := tLarge - time.Duration(invLarge)*tBoot
 	if num < 0 {
 		num = 0
 	}
-	den := tSmall - tBoot
+	den := tSmall - time.Duration(invSmall)*tBoot
 	if den < minBase {
 		den = minBase
 	}

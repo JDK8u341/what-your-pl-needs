@@ -68,6 +68,15 @@ func TestCanonicalJSON(t *testing.T) {
 	if res.Passed {
 		t.Fatal("expected failure on trailing garbage")
 	}
+
+	// Huge exponents beyond int64 MUST compare accurately without overflow or OOM!
+	hugeEq := CanonicalJSON{ExpectedJSON: `1e9223372036854775808`}
+	if res := hugeEq.Verify(Actual{Stdout: []byte(`10e9223372036854775807`), ExitCode: 0}); !res.Passed {
+		t.Fatalf("expected 1e9223372036854775808 == 10e9223372036854775807, got %s", res.Message)
+	}
+	if res := hugeEq.Verify(Actual{Stdout: []byte(`1`), ExitCode: 0}); res.Passed {
+		t.Fatal("expected 1 != 1e9223372036854775808")
+	}
 }
 
 func TestExitAndNonEmptyStderr(t *testing.T) {

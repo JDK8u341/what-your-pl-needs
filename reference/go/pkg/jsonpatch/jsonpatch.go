@@ -148,67 +148,10 @@ func resolveTokens(doc *jsonx.Value, tokens []string) (*jsonx.Value, error) {
 	return cur, nil
 }
 
-// NormalizeDecimal normalizes any valid JSON number lexeme into canonical (neg, sigDigits, exp)
-// so exact mathematical equality (1 == 1.0 == 1e0, -0 == 0) holds even beyond 53-bit float precision.
-func NormalizeDecimal(raw string) (neg bool, sig string, exp int64) {
-	pos := 0
-	if pos < len(raw) && raw[pos] == '-' {
-		neg = true
-		pos++
-	}
-	var digits []byte
-	fracLen := int64(0)
-	inFrac := false
-	for pos < len(raw) {
-		c := raw[pos]
-		if c == '.' {
-			inFrac = true
-			pos++
-			continue
-		}
-		if c == 'e' || c == 'E' {
-			pos++
-			break
-		}
-		digits = append(digits, c)
-		if inFrac {
-			fracLen++
-		}
-		pos++
-	}
-	var parsedExp int64
-	if pos < len(raw) {
-		parsedExp, _ = coreio.ParseInt64(raw[pos:])
-	}
-	exp = parsedExp - fracLen
-
-	// Strip leading zeros.
-	lo := 0
-	for lo < len(digits) && digits[lo] == '0' {
-		lo++
-	}
-	if lo == len(digits) {
-		return false, "0", 0
-	}
-	digits = digits[lo:]
-
-	// Strip trailing zeros and adjust exponent.
-	hi := len(digits)
-	for hi > 0 && digits[hi-1] == '0' {
-		hi--
-		exp++
-	}
-	return neg, string(digits[:hi]), exp
-}
-
-// NumbersEqual compares two JSON numeric lexemes for exact mathematical equality.
+// NumbersEqual compares two JSON numeric lexemes for exact mathematical equality
+// using arbitrary-precision decimal normalization (no float64 or int64 exponent overflow).
 func NumbersEqual(rawA, rawB string) bool {
-	if rawA == rawB {
-		return true
-	}
-	na, sa, ea := NormalizeDecimal(rawA)
-	nb, sb, eb := NormalizeDecimal(rawB)
-	return na == nb && ea == eb && sa == sb
+	return jsonx.EqualDecimal(rawA, rawB)
 }
 
 // DeepEqual checks RFC 6902 §4.6 deep structural equality between two JSON values.

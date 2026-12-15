@@ -108,8 +108,32 @@ type TestCase struct {
 	Timeout time.Duration
 	Oracle  oracle.Oracle
 
+	// MaxWorkingRSSBytes enforces PeakRSS <= M_base + MaxWorkingRSSBytes when > 0,
+	// checked uniformly for BOTH Gate 1 (e.g. adversarial zip/length bombs) and Gate 2 cases.
+	MaxWorkingRSSBytes uint64
+
 	// Stress holds Gate 2 thresholds (used when Category == CategoryStress).
 	Stress *StressSpec
+}
+
+// EffectiveMaxWorkingRSSBytes returns the enforced working RSS ceiling in bytes (0 if none),
+// combining TestCase.MaxWorkingRSSBytes and Stress.MaxWorkingRSSBytes (taking the tighter positive cap if both are set).
+func (tc TestCase) EffectiveMaxWorkingRSSBytes() uint64 {
+	a := tc.MaxWorkingRSSBytes
+	var b uint64
+	if tc.Stress != nil {
+		b = tc.Stress.MaxWorkingRSSBytes
+	}
+	if a > 0 && b > 0 {
+		if a < b {
+			return a
+		}
+		return b
+	}
+	if a > 0 {
+		return a
+	}
+	return b
 }
 
 // UsesSandbox reports whether this test case requires an isolated temporary directory.

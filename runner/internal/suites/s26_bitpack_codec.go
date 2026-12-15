@@ -853,7 +853,8 @@ func buildCases26BitpackCodec() []TestCase {
 	}
 
 	// ---- Gate 2: Stress (Varint N=20k vs 10N=200k + Huffman N=100KB vs 10N=1MB) ----
-	smallVarIn, smallVarEnc, _ := buildVarintBatch(20_000)
+	smallVarIn, smallVarEnc, smallVarDec := buildVarintBatch(20_000)
+	smallVarDecSHA := sha256.Sum256([]byte(smallVarDec))
 	largeVarIn, largeVarEnc, largeVarDec := buildVarintBatch(200_000)
 	largeVarEncSHA := sha256.Sum256(largeVarEnc)
 	largeVarDecSHA := sha256.Sum256([]byte(largeVarDec))
@@ -898,8 +899,25 @@ func buildCases26BitpackCodec() []TestCase {
 					SmallArgv:    []string{"varint-enc", "--mode", "zigzag64"},
 					SmallStdin:   smallVarIn,
 					SmallTimeout: 15 * time.Second,
-					SmallOracle:  oracle.ExactBytes{Expected: smallVarEnc},
-					MaxRatio:     25.0,
+					SmallOracle: oracle.CustomFunc{
+						Label: "Varint20kRoundTrip",
+						Fn: func(act oracle.Actual) oracle.Result {
+							if res := (oracle.ExactBytes{Expected: smallVarEnc}).Verify(act); !res.Passed {
+								return res
+							}
+							if act.Invoke != nil {
+								dec, err := act.Invoke([]string{"varint-dec", "--mode", "zigzag64"}, act.Stdout)
+								if err != nil || dec.ExitCode != 0 {
+									return oracle.Result{Passed: false, Message: fmt.Sprintf("20k varint-dec failed: exit=%d err=%v", dec.ExitCode, err)}
+								}
+								if sha256.Sum256(dec.Stdout) != smallVarDecSHA {
+									return oracle.Result{Passed: false, Message: "20k varint-dec round-trip SHA mismatch"}
+								}
+							}
+							return oracle.Result{Passed: true, Message: "20k zigzag64 encode+decode exact"}
+						},
+					},
+					MaxRatio: 25.0,
 				},
 			},
 		},
