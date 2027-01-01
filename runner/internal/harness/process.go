@@ -62,8 +62,8 @@ func resolveExecutable(argv0, baseDir string) (string, error) {
 }
 
 // buildEnvList starts from the full inherited environment (respecting the honor-system rule:
-// never strip PATH or host toolchain variables), removes any explicitly requested UnsetEnv keys,
-// and applies config/case Env overrides.
+// never strip PATH or host toolchain variables), applies config/case overrides,
+// then removes explicitly unset keys so a profile cannot invalidate a test fixture.
 func buildEnvList(overrides map[string]string, unset []string) []string {
 	caseInsensitive := runtime.GOOS == "windows"
 	normKey := func(k string) string {
@@ -87,11 +87,11 @@ func buildEnvList(overrides map[string]string, unset []string) []string {
 		v := entry[idx+1:]
 		envMap[normKey(k)] = kv{key: k, val: v}
 	}
-	for _, k := range unset {
-		delete(envMap, normKey(k))
-	}
 	for k, v := range overrides {
 		envMap[normKey(k)] = kv{key: k, val: v}
+	}
+	for _, k := range unset {
+		delete(envMap, normKey(k))
 	}
 
 	keys := make([]string, 0, len(envMap))

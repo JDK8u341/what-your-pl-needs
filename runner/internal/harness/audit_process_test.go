@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -62,5 +63,15 @@ func TestChildReadsAfterClosingOutput(t *testing.T) {
 	})
 	if res.StartErr != nil || res.TimedOut || res.ExitCode != 0 || res.StdinWriteErr != nil {
 		t.Fatalf("input truncated after stdout/stderr EOF: %+v", res)
+	}
+}
+
+func TestCaseUnsetWinsOverConfigEnv(t *testing.T) {
+	const key = "WYPN_UNSET_IN_FIXTURE"
+	t.Setenv(key, "host")
+	for _, pair := range buildEnvList(map[string]string{key: "profile"}, []string{key}) {
+		if strings.HasPrefix(pair, key+"=") {
+			t.Fatalf("fixture explicitly unset %s, but child would see %q", key, pair)
+		}
 	}
 }

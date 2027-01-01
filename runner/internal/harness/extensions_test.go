@@ -12,12 +12,14 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -53,6 +55,11 @@ func TestExtHelperProcess(t *testing.T) {
 			os.Exit(2)
 		}
 		defer ln.Close()
+		// SignalTerm sends SIGTERM as well as stdin EOF on POSIX. Install
+		// the graceful handler before declaring the test server ready.
+		term := make(chan os.Signal, 1)
+		signal.Notify(term, syscall.SIGTERM)
+		defer signal.Stop(term)
 		fmt.Printf("READY %s\n", ln.Addr().String())
 		_ = os.Stdout.Sync()
 
@@ -83,8 +90,12 @@ func TestExtHelperProcess(t *testing.T) {
 			}
 		}()
 
-		// Graceful shutdown on stdin EOF.
-		_, _ = io.Copy(io.Discard, os.Stdin)
+		stdinEOF := make(chan struct{})
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); close(stdinEOF) }()
+		select {
+		case <-stdinEOF:
+		case <-term:
+		}
 		_ = ln.Close()
 		wg.Wait()
 		os.Exit(0)
