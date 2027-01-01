@@ -236,6 +236,8 @@ func s95Cases() []TestCase {
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///main.ml"},"position":{"line":1,"character":21}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///main.ml"},"position":{"line":0,"character":15}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///mod.ml"},"options":{"tabSize":2,"insertSpaces":true}}}`))
+				in.Write(s95Frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///prefix.ml","version":1,"text":"let make_local x = x + 1\nlet y = ma"}}}`))
+				in.Write(s95Frame(`{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///prefix.ml"},"position":{"line":1,"character":10}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":5,"method":"shutdown"}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","method":"exit"}`))
 
@@ -251,9 +253,27 @@ func s95Cases() []TestCase {
 				if !ok {
 					return s8Fail("missing completion id=2", 1, out.PeakRSSBytes, out.Duration, out)
 				}
-				compRaw, _ := json.Marshal(comp)
-				if !strings.Contains(string(compRaw), "make_num") {
-					return s8Fail("completion missing make_num: "+string(compRaw), 1, out.PeakRSSBytes, out.Duration, out)
+				has := func(f map[string]any, name string) bool {
+					var v struct {
+						Items []struct {
+							Label  string
+							Kind   int
+							Detail string
+						}
+					}
+					if !s95TypedResult(f, &v) {
+						return false
+					}
+					for _, i := range v.Items {
+						if i.Label == name && i.Kind > 0 && i.Detail != "" {
+							return true
+						}
+					}
+					return false
+				}
+				pref, ok := s95FindByID(frames, 6)
+				if !has(comp, "make_num") || !ok || !has(pref, "make_local") {
+					return s8Fail("completion missing typed member/prefix candidate", 1, out.PeakRSSBytes, out.Duration, out)
 				}
 				def, ok := s95FindByID(frames, 3)
 				if !ok {
@@ -320,6 +340,8 @@ func s95Cases() []TestCase {
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 			},
 		},
+		{Name: "lsp_utf16_emoji_didchange_and_crossfile_def", Category: CategoryConformance, Description: "Validate every one of 15 incremental post-emoji edits and exact diagnostic, hover, definition and formatting coordinates", Timeout: 15 * time.Second, CustomRun: s95UTF16Edits},
+		{Name: "lsp_drip_framing_and_exit_without_shutdown", Category: CategoryAdversarial, Description: "Drip single-byte LSP frames and coalesce notifications before exit without shutdown", Timeout: 15 * time.Second, CustomRun: s95Drip},
 		{
 			Name:        "stress_workspace_200_incremental_edits",
 			Category:    CategoryStress,
