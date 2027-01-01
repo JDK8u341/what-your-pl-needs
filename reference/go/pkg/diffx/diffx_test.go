@@ -17,6 +17,10 @@ func TestDiffPatchRoundTripAndNoNewline(t *testing.T) {
 		{"identical", "a\nb\nc\n", "a\nb\nc\n", 3},
 		{"basic_edit", "a\nb\nc\nd\n", "a\nB\nc\nd\ne\n", 3},
 		{"u0_multi", "1\n2\n3\n4\n5\n6\n7\n8\n", "1\nX\n3\n4\n5\n6\nY\n8\n", 0},
+		// With zero-context hunks, the second "same" is also a valid match.
+		// Searching the original using *output* coordinates edits the wrong line.
+		{"repeat_after_insertion", "head\nsame\nsame\nend\n", "new\nhead\nchanged\nsame\nend\n", 0},
+		{"large_first_hunk", "head\na\ntail\n", strings.Repeat("new\n", 60) + "head\nb\ntail\n", 0},
 		{"empty_to_nonempty", "", "a\nb\nc\n", 3},
 		{"nonempty_to_empty", "a\nb\nc\n", "", 3},
 		{"no_nl_a_only", "a\nb", "a\nb\n", 3},

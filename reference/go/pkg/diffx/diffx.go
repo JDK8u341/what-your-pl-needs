@@ -705,7 +705,6 @@ func ApplyPatch(target []byte, patch *Patch, reverse bool) ([]byte, error) {
 	outLines := make([]string, 0, len(doc.Lines))
 	outNoNL := doc.NoNL
 	cursor := 0
-	cumDelta := 0
 
 	for hIdx, rawHunk := range patch.Hunks {
 		h := rawHunk
@@ -713,15 +712,12 @@ func ApplyPatch(target []byte, patch *Patch, reverse bool) ([]byte, error) {
 			h = reverseHunk(rawHunk)
 		}
 
-		var expected int
-		if h.OldCount == 0 {
-			if h.OldStart == 0 {
-				expected = 0
-			} else {
-				expected = h.OldStart + cumDelta
-			}
-		} else {
-			expected = (h.OldStart - 1) + cumDelta
+		// Match against the immutable input, not the partially built output.
+		// OldStart is already in input coordinates (NewStart when reversed).
+		// A zero-length range denotes the line *before* the insertion.
+		expected := h.OldStart
+		if h.OldCount != 0 {
+			expected--
 		}
 
 		matchedPos := -1
@@ -772,7 +768,6 @@ func ApplyPatch(target []byte, patch *Patch, reverse bool) ([]byte, error) {
 		}
 
 		cursor = matchedPos + h.OldCount
-		cumDelta += h.NewCount - h.OldCount
 	}
 
 	// Copy any remaining untouched tail lines.

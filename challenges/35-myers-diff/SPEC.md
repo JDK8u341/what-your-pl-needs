@@ -62,7 +62,7 @@ myers-diff patch [-R] --patch <PATCH_FILE> [--in-place <TARGET> | <TARGET>]
 - `-R` (reverse): swaps `-` ↔ `+` lines, swaps old ↔ new hunk ranges, and swaps `\ No newline at end of file` markers before applying!
 - **Strict Hunk Verification**:
   - Parse every `@@ -a[,b] +c[,d] @@` hunk (malformed hunk header or line count mismatch against `b`/`d` → exit `1`!).
-  - Locate the hunk at its expected 1-based offset (adjusted by cumulative delta of earlier hunks); if exact position fails, search deterministically by increasing distance `1, -1, 2, -2, ..., ±50` lines (never overlapping an earlier applied hunk!).
+  - Locate the hunk at its expected old-file position (new-file position under `-R`). When matching the original, unmodified input, use that range directly; only matchers working on an already-edited buffer adjust it by the cumulative line-count change from earlier hunks. In either case, if exact position fails, search deterministically by increasing distance `1, -1, 2, -2, ..., ±50` lines (never overlapping an earlier applied hunk!).
   - ALL context (`' '`) and delete (`'-'`) lines (plus end-of-file no-newline state when matching EOF) MUST match verbatim; if any hunk fails to match → **reject the entire patch** (exit `1` + diagnostic naming failing hunk number to `stderr`).
 - **Strict Atomicity (`DP-04`)**:
   - Apply and validate ALL hunks in memory BEFORE touching disk or writing `stdout`.
@@ -136,6 +136,7 @@ FUNCTION myers_ses(a: Array<u32>, b: Array<u32>) -> List<EditOp>:
 | :--- | :--- | :--- | :--- |
 | `smoke` | `identical_and_basic_diff` | Identical files (`0` bytes, exit `0`) + basic insert/delete/modify unified diff (exit `1`) + `patch` round-trip (exit `0`) | `ExactBytes` |
 | `conformance` | `context_merge_and_u0` | Multi-hunk file with `-U 3` merging close edits & keeping distant edits separate, plus `-U 0` zero-context diff + round-trip `patch` | `ExactBytes` |
+| `conformance` | `multihunk_input_coordinates` | A leading insertion must not shift a later replacement onto an identical neighboring line | `ExactBytes` |
 | `conformance` | `no_trailing_newline` | Missing trailing `\n` on A only, B only, and both (`\ No newline at end of file` exact placement) + forward & `-R` reverse `patch` round-trip | `ExactBytes` |
 | `conformance` | `empty_and_offset_patch` | Empty-to-nonempty (`@@ -0,0 +1,3 @@`), nonempty-to-empty (`@@ -1,3 +0,0 @@`), and shifted-offset patch (+5 lines) + `-R` reverse patch | `ExactBytes` |
 | `adversarial` | `atomic_conflict_rollback` | 2-hunk patch where hunk 1 matches and hunk 2 conflicts under `--in-place target.txt` → exit `1`, `stdout` empty, `target.txt` byte-for-byte unchanged! | `AllOf` (`ExitAndNonEmptyStderr` + `CustomFunc` file-unchanged) |
