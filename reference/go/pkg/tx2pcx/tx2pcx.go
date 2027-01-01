@@ -71,11 +71,12 @@ type shardTxRecord struct {
 
 // LockManager implements Wound-Wait deadlock prevention for shard keys.
 type LockManager struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	holders *mapx.Map[string, uint64] // key -> holder txID
-	wounded *mapx.Map[uint64, bool]   // txID -> wounded
-	closed  bool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	holders  *mapx.Map[string, uint64] // key -> holder txID
+	wounded  *mapx.Map[uint64, bool]   // txID -> wounded
+	prepared *mapx.Map[uint64, bool]   // durable YES votes; only a decision may release their locks
+	closed   bool
 }
 
 func u64Hash(k uint64) uint64 {
@@ -90,8 +91,9 @@ func u64Eq(a, b uint64) bool { return a == b }
 
 func NewLockManager() *LockManager {
 	lm := &LockManager{
-		holders: mapx.NewStringMap[uint64](),
-		wounded: mapx.New[uint64, bool](u64Hash, u64Eq),
+		holders:  mapx.NewStringMap[uint64](),
+		wounded:  mapx.New[uint64, bool](u64Hash, u64Eq),
+		prepared: mapx.New[uint64, bool](u64Hash, u64Eq),
 	}
 	lm.cond = sync.NewCond(&lm.mu)
 	return lm
@@ -114,6 +116,7 @@ func (lm *LockManager) IsWounded(txID uint64) bool {
 func (lm *LockManager) MarkWounded(txID uint64) {
 	lm.mu.Lock()
 	lm.wounded.Put(txID, true)
+	lm.prepared.Delete(txID)
 	lm.releaseHolderLocked(txID)
 	lm.cond.Broadcast()
 	lm.mu.Unlock()
@@ -133,6 +136,7 @@ func (lm *LockManager) releaseHolderLocked(txID uint64) {
 
 func (lm *LockManager) ReleaseTx(txID uint64) {
 	lm.mu.Lock()
+	lm.prepared.Delete(txID)
 	lm.releaseHolderLocked(txID)
 	lm.cond.Broadcast()
 	lm.mu.Unlock()
@@ -158,6 +162,12 @@ func (lm *LockManager) Acquire(key string, txID uint64, latestTSFn func(string) 
 		if !held || holder == txID {
 			lm.holders.Put(key, txID)
 			return "ok", woundedIDs
+		}
+		if lm.prepared.Has(holder) {
+			// A participant that has voted YES cannot revoke its vote.
+			// Even an older writer must retry rather than wound a
+			// prepared or in-doubt transaction.
+			return "write_conflict", nil
 		}
 		if txID < holder {
 			// Older wounds younger!
@@ -255,6 +265,7 @@ func (s *ShardServer) recoverLocked() error {
 			if rec, derr := decodeShardTxRecord(ent.Value); derr == nil {
 				s.txs.Put(rec.TxID, rec)
 				if rec.Status == shardPrepared {
+					s.locks.prepared.Put(rec.TxID, true)
 					for _, w := range rec.Writes {
 						s.locks.holders.Put(w.Key, rec.TxID)
 					}
@@ -335,6 +346,44 @@ func (s *ShardServer) persistKeyVersionsLocked(key string, vers []mvccVersion) {
 	}
 	b, _ := jsonx.EncodeCanonicalJCS(jsonx.ArrayVal(arr))
 	_ = s.wal.Put("mvcc:"+key, b, false)
+}
+
+// recordPrepared atomically validates ownership and freezes every write lock
+// through the durable PREPARE record. The lock manager also takes s.mu to
+// check commit timestamps, so the order here must be locks.mu then s.mu.
+func (s *ShardServer) recordPrepared(txID, readTS uint64, writes []writeItem) string {
+	s.locks.mu.Lock()
+	defer s.locks.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if rec, exists := s.txs.Get(txID); exists {
+		switch rec.Status {
+		case shardPrepared, shardCommitted:
+			return "ok"
+		case shardAborted:
+			return "aborted"
+		}
+	}
+	if s.locks.closed || s.locks.wounded.Has(txID) {
+		return "wound"
+	}
+	for _, wi := range writes {
+		holder, held := s.locks.holders.Get(wi.Key)
+		if !held || holder != txID {
+			return "wound"
+		}
+		if s.latestCommitTSLocked(wi.Key) > readTS {
+			return "write_conflict"
+		}
+	}
+	rec := &shardTxRecord{TxID: txID, Status: shardPrepared, Writes: writes}
+	if err := s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(rec), true); err != nil {
+		return "shard_error"
+	}
+	s.txs.Put(txID, rec)
+	s.locks.prepared.Put(txID, true)
+	return "ok"
 }
 
 func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
@@ -477,11 +526,14 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			}
 		}
 
-		s.mu.Lock()
-		rec := &shardTxRecord{TxID: txID, Status: shardPrepared, Writes: writes}
-		s.txs.Put(txID, rec)
-		_ = s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(rec), true)
-		s.mu.Unlock()
+		if reason := s.recordPrepared(txID, readTS, writes); reason != "ok" {
+			out := jsonx.ObjectVal()
+			out.ObjSet("type", jsonx.StringVal("PREPARE_ABORT"))
+			out.ObjSet("tx_id", jsonx.UintVal(txID))
+			out.ObjSet("reason", jsonx.StringVal(reason))
+			writeJSON(w, 200, out)
+			return
+		}
 
 		out := jsonx.ObjectVal()
 		out.ObjSet("type", jsonx.StringVal("PREPARE_OK"))
@@ -658,15 +710,15 @@ func OpenCoordinator(dataDir string, shards []ShardSpec, faultPoint string) (*Co
 	sortx.SortStable(sids, coreio.CompareStrings)
 
 	c := &Coordinator{
-		dataDir:    dataDir,
-		wal:        db,
-		ring:       ring,
-		shardAddrs: shardAddrs,
-		shardIDs:   sids,
+		dataDir:         dataDir,
+		wal:             db,
+		ring:            ring,
+		shardAddrs:      shardAddrs,
+		shardIDs:        sids,
 		faultPoint:      faultPoint,
 		inFlightCommits: mapx.New[uint64, bool](u64Hash, u64Eq),
 		txs:             mapx.New[uint64, *coordTxRecord](u64Hash, u64Eq),
-		stopCh:     make(chan struct{}),
+		stopCh:          make(chan struct{}),
 	}
 
 	if v, err := db.Get("meta:next_tx_id"); err == nil {
