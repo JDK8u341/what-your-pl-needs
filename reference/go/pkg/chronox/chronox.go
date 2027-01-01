@@ -62,7 +62,7 @@ func DaysFromCivil(y int64, m, d int) int64 {
 	} else {
 		mp = int64(m + 9)
 	}
-	doy := (153*mp+2)/5 + int64(d) - 1      // [0, 365]
+	doy := (153*mp+2)/5 + int64(d) - 1     // [0, 365]
 	doe := yoe*365 + yoe/4 - yoe/100 + doy // [0, 146096]
 	return era*146097 + doe - 719468
 }
@@ -71,7 +71,7 @@ func DaysFromCivil(y int64, m, d int) int64 {
 func CivilFromDays(z int64) (y int64, m, d int) {
 	z += 719468
 	era := FloorDiv(z, 146097)
-	doe := z - era*146097                                // [0, 146096]
+	doe := z - era*146097                                  // [0, 146096]
 	yoe := (doe - doe/1460 + doe/36524 - doe/146096) / 365 // [0, 399]
 	y = yoe + era*400
 	doy := doe - (365*yoe + yoe/4 - yoe/100) // [0, 365]
@@ -196,10 +196,12 @@ func ParseRFC3339(s string) (epoch int64, offsetSec int, err error) {
 		return 0, 0, err
 	}
 	pos := 19
+	nonzeroFraction := false
 	if pos < len(s) && s[pos] == '.' {
 		pos++
 		fracStart := pos
 		for pos < len(s) && isDigit(s[pos]) {
+			nonzeroFraction = nonzeroFraction || s[pos] != '0'
 			pos++
 		}
 		if pos == fracStart {
@@ -228,7 +230,13 @@ func ParseRFC3339(s string) (epoch int64, offsetSec int, err error) {
 	}
 
 	localEpoch := DaysFromCivil(y, m, d)*86400 + int64(hh)*3600 + int64(mm)*60 + int64(ss)
-	return localEpoch - int64(offsetSec), offsetSec, nil
+	epoch = localEpoch - int64(offsetSec)
+	// Civil seconds identify the floor. For a negative instant with a
+	// nonzero fraction, truncation toward Unix epoch is one second later.
+	if epoch < 0 && nonzeroFraction {
+		epoch++
+	}
+	return epoch, offsetSec, nil
 }
 
 // FormatRFC3339 formats a Unix epoch timestamp in seconds at offsetSec.

@@ -401,3 +401,19 @@ func TestVixieCronJumpingAndDST(t *testing.T) {
 		}
 	}
 }
+
+func TestParseRFC3339SubsecondTruncation(t *testing.T) {
+	for _, tt := range []struct {
+		input string
+		want  int64
+	}{
+		{"1969-12-31T23:59:59.500Z", 0},
+		{"1970-01-01T00:59:58.500+01:00", -1},
+		{"1969-12-31T23:59:59.000Z", -1},
+		{"1970-01-01T00:00:01.900Z", 1},
+	} {
+		if epoch, _, err := ParseRFC3339(tt.input); err != nil || epoch != tt.want {
+			t.Errorf("ParseRFC3339(%q) epoch = %d, %v; want %d", tt.input, epoch, err, tt.want)
+		}
+	}
+}
