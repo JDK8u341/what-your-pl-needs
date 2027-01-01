@@ -1072,3 +1072,12 @@ func (p *FaultProxy) Close() error {
 	})
 	return nil
 }
+
+// ResourceSample snapshots this same running service. Peak RSS at exit is
+// still obtained independently by the normal process accounting path.
+func (m *ManagedProcess) ResourceSample() (rss uint64, handles int, err error) {
+	if s, ok := m.backend.(interface{ ResourceSample() (uint64, int, error) }); ok {
+		return s.ResourceSample()
+	}
+	return 0, 0, fmt.Errorf("live RSS and descriptor accounting unavailable on this platform")
+}

@@ -1,6 +1,7 @@
 package suites
 
 import (
+	"bufio"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -11,8 +12,8 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,18 +21,18 @@ import (
 )
 
 type s100Cluster struct {
-	obs      ManagedProc
-	obsAddr  string
-	core1    ManagedProc
+	obs       ManagedProc
+	obsAddr   string
+	core1     ManagedProc
 	core1Addr string
-	core2    ManagedProc
+	core2     ManagedProc
 	core2Addr string
-	worker1  ManagedProc
-	worker2  ManagedProc
-	gw       ManagedProc
-	gwAddr   string
-	gwURL    string
-	obsURL   string
+	worker1   ManagedProc
+	worker2   ManagedProc
+	gw        ManagedProc
+	gwAddr    string
+	gwURL     string
+	obsURL    string
 }
 
 func s100StartCluster(ctx CustomRunContext, dir string, timeout time.Duration) (*s100Cluster, error) {
@@ -319,7 +320,7 @@ func s100Slow42WasmB64(iters int32) string {
 		0x03, 0x40, // loop
 		0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, // local.tee 0 (i - 1)
 		0x0d, 0x00, // br_if 0 (loop while i != 0)
-		0x0b, // end loop
+		0x0b,       // end loop
 		0x41, 0x2a, // i32.const 42
 		0x0b,
 	)
@@ -336,126 +337,234 @@ func s100Slow42WasmB64(iters int32) string {
 	return base64.StdEncoding.EncodeToString(m)
 }
 
-func s100RunSoakPass(ctx CustomRunContext, dir string, soakDur time.Duration) (uint64, time.Duration, int64, int64, int, error) {
-	cl, err := s100StartCluster(ctx, dir, s7CtxRemaining(ctx, 85*time.Second))
-	if err != nil {
-		return 0, 0, 0, 0, 1, err
+type s100Sample struct {
+	rss uint64
+	fds int
+}
+type s100Sampler interface{ ResourceSample() (uint64, int, error) }
+
+// Compare medians of the first/last thirds of samples after warmup. Short-lived
+// socket or GC spikes are not growth; each service must remain within bounds.
+func s100ResourceTrend(samples []s100Sample) error {
+	if len(samples) < 3 {
+		return fmt.Errorf("insufficient post-warmup samples")
 	}
-	defer cl.killAll()
-
-	hc := &http.Client{Timeout: 5 * time.Second}
-	jwt, err := s100IssueJWT(hc, cl.gwURL, "alice")
-	if err != nil {
-		return 0, 0, 0, 0, 1, err
+	k := len(samples) / 3
+	median := func(chunk []s100Sample) (uint64, int) {
+		m := make([]uint64, len(chunk))
+		h := make([]int, len(chunk))
+		for i, s := range chunk {
+			m[i] = s.rss
+			h[i] = s.fds
+		}
+		sort.Slice(m, func(i, j int) bool { return m[i] < m[j] })
+		sort.Ints(h)
+		return m[len(m)/2], h[len(h)/2]
 	}
-	auth := "Bearer " + jwt
-	_, _, _ = s98DoAuthRequest(hc, "POST", cl.gwURL+"/api/docs", auth, `{"id":"soak-doc","title":"Soak","body":"Baseline"}`)
-
-	var totalReqs, errReqs int64
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for w := 0; w < 4; w++ {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
-			c := &http.Client{Timeout: 5 * time.Second}
-			i := 0
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-				}
-				st, _, rerr := s98DoAuthRequest(c, "GET", cl.gwURL+"/api/docs/soak-doc", auth, "")
-				atomic.AddInt64(&totalReqs, 1)
-				if rerr != nil || st != 200 {
-					atomic.AddInt64(&errReqs, 1)
-				}
-				if i%20 == 0 {
-					_, _, _ = s98DoAuthRequest(c, "GET", cl.gwURL+"/api/search?q=Baseline", auth, "")
-				}
-				i++
-			}
-		}(w)
+	a, f := median(samples[:k])
+	b, g := median(samples[len(samples)-k:])
+	if b > a && float64(b-a) >= .10*96*float64(mib64) {
+		return fmt.Errorf("RSS grew %.2f MiB, require <9.6 MiB", float64(b-a)/float64(mib64))
 	}
-
-	time.Sleep(soakDur)
-	close(stop)
-	wg.Wait()
-
-	peak, dur, exitCode := cl.stopGracefully()
-	return peak, dur, totalReqs, errReqs, exitCode, nil
+	// One transient socket pair may straddle a sample; a rising trend of more
+	// than two open descriptors/handles is not accepted.
+	if g > f+2 {
+		return fmt.Errorf("open descriptors/handles grew from %d to %d", f, g)
+	}
+	return nil
 }
 
-func s100MakeSoak(soakDur time.Duration) func(CustomRunContext) CustomRunResult {
+// Start the drain while the gateway has a partially delivered, valid POST
+// on a previously used keep-alive connection. Its final byte is sent AFTER
+// requesting graceful termination; a reset/early close is a real failure.
+func s100DrainGateway(gw ManagedProc, addr, token string) error {
+	c, e := net.DialTimeout("tcp", addr, 3*time.Second)
+	if e != nil {
+		return e
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReader(c)
+	fmt.Fprintf(c, "GET /api/docs/soak-doc HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\n\r\n", addr, token)
+	resp, e := http.ReadResponse(br, &http.Request{Method: "GET"})
+	if e != nil {
+		return e
+	}
+	_, e = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if e != nil || resp.StatusCode != 200 {
+		return fmt.Errorf("drain preflight status %d err %v", resp.StatusCode, e)
+	}
+	body := `{"id":"draining","title":"Drain","body":"complete"}`
+	if _, e = fmt.Fprintf(c, "POST /api/docs HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", addr, token, len(body), body[:len(body)-1]); e != nil {
+		return e
+	}
+	time.Sleep(30 * time.Millisecond)
+	if e = gw.Stdin().Close(); e != nil {
+		return e
+	}
+	if _, e = io.WriteString(c, body[len(body)-1:]); e != nil {
+		return e
+	}
+	resp, e = http.ReadResponse(br, &http.Request{Method: "POST"})
+	if e != nil {
+		return e
+	}
+	defer resp.Body.Close()
+	_, e = io.Copy(io.Discard, resp.Body)
+	if e != nil || resp.StatusCode != 200 {
+		return fmt.Errorf("request interrupted during drain: status %d err %v", resp.StatusCode, e)
+	}
+	return nil
+}
+
+func s100MakeSoak(large bool) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
+		n := 5
+		if large {
+			n = ctx.SoakSeconds
+			if n == 0 {
+				n = 30
+			}
+		}
+		soak := time.Duration(n) * time.Second
 		dir, clean, err := s8MakeDir(ctx, "s100-soak")
 		if err != nil {
 			return CustomRunResult{Message: err.Error()}
 		}
 		defer clean()
-
-		if soakDur >= 2*time.Second {
-			warmDir := filepath.Join(dir, "warm")
-			soakDir := filepath.Join(dir, "soak")
-			if err := os.MkdirAll(warmDir, 0o755); err != nil {
-				return CustomRunResult{Message: err.Error()}
-			}
-			if err := os.MkdirAll(soakDir, 0o755); err != nil {
-				return CustomRunResult{Message: err.Error()}
-			}
-			peakWarm, durWarm, reqWarm, errWarm, codeWarm, werr := s100RunSoakPass(ctx, warmDir, 2500*time.Millisecond)
-			if werr != nil {
-				return CustomRunResult{Message: werr.Error()}
-			}
-			if errWarm > 0 || reqWarm == 0 || codeWarm != 0 {
-				return CustomRunResult{
-					Passed: false, ExitCode: codeWarm, Duration: durWarm, PeakRSSBytes: peakWarm, InvocationCount: 6,
-					Message: fmt.Sprintf("warmup failures: total=%d errs=%d exit=%d", reqWarm, errWarm, codeWarm),
-				}
-			}
-			peakSoak, durSoak, totalReqs, errReqs, exitCode, serr := s100RunSoakPass(ctx, soakDir, soakDur)
-			if serr != nil {
-				return CustomRunResult{Message: serr.Error()}
-			}
-			peak := s7MaxU64(peakWarm, peakSoak)
-			dur := durWarm + durSoak
-			if errReqs > 0 || totalReqs == 0 || exitCode != 0 {
-				return CustomRunResult{
-					Passed: false, ExitCode: exitCode, Duration: dur, PeakRSSBytes: peak, InvocationCount: 12,
-					Message: fmt.Sprintf("soak failures: total=%d errs=%d exit=%d", totalReqs, errReqs, exitCode),
-				}
-			}
-			if peakSoak > peakWarm && peakWarm > 0 {
-				slope := float64(peakSoak-peakWarm) / float64(peakWarm)
-				if slope >= 0.10 {
-					return CustomRunResult{
-						Passed: false, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 12,
-						Message: fmt.Sprintf("post-warmup RSS slope %.2f%% >= 10%% (warm=%d soak=%d)", slope*100, peakWarm, peakSoak),
+		cluster, err := s100StartCluster(ctx, dir, s7CtxRemaining(ctx, 88*time.Second))
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		defer cluster.killAll()
+		hc := &http.Client{Timeout: 5 * time.Second}
+		defer hc.CloseIdleConnections()
+		jwt, e := s100IssueJWT(hc, cluster.gwURL, "alice")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		auth := "Bearer " + jwt
+		st, _, e := s98DoAuthRequest(hc, "POST", cluster.gwURL+"/api/docs", auth, `{"id":"soak-doc","title":"Soak","body":"Baseline"}`)
+		if e != nil || st != 200 {
+			return CustomRunResult{Message: fmt.Sprintf("create soak document: %d %v", st, e)}
+		}
+		ws1, e := s100DialWS(cluster.gwAddr, "/ws/docs/soak-doc", jwt)
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		defer ws1.Close()
+		ws2, e := s100DialWS(cluster.gwAddr, "/ws/docs/soak-doc", jwt)
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		defer ws2.Close()
+		// Bounded-rate mixed workload: one HTTP request per lane per 80 ms. Avoid
+		// making the meaning of a 60-second soak depend on local machine throughput.
+		var active sync.WaitGroup
+		stop := make(chan struct{})
+		var once sync.Once
+		stopWork := func() { once.Do(func() { close(stop); active.Wait() }) }
+		defer stopWork()
+		var ok, fail atomic.Int64
+		for lane := 0; lane < 4; lane++ {
+			active.Add(1)
+			go func(lane int) {
+				defer active.Done()
+				tick := time.NewTicker(80 * time.Millisecond)
+				defer tick.Stop()
+				for {
+					select {
+					case <-stop:
+						return
+					case <-tick.C:
+						path := "/api/docs/soak-doc"
+						if lane == 3 {
+							path = "/api/search?q=Baseline"
+						}
+						st, _, e := s98DoAuthRequest(hc, "GET", cluster.gwURL+path, auth, "")
+						if e != nil || st != 200 {
+							fail.Add(1)
+						} else {
+							ok.Add(1)
+						}
 					}
 				}
+			}(lane)
+		}
+		// Start and verify an actual Wasm job as the concurrent traffic continues.
+		st, jb, e := s98DoAuthRequest(hc, "POST", cluster.gwURL+"/api/jobs", auth, fmt.Sprintf(`{"wasm_b64":%q}`, s100Const42WasmB64()))
+		jm, _ := s8ParseJSONObject(jb)
+		job, _ := jm["id"].(string)
+		if e != nil || st != 200 || job == "" {
+			return CustomRunResult{Message: "Wasm job submission failed"}
+		}
+		svcs := []ManagedProc{cluster.gw, cluster.core1, cluster.core2, cluster.worker1, cluster.worker2, cluster.obs}
+		names := []string{"gateway", "core1", "core2", "worker1", "worker2", "obs"}
+		records := make([][]s100Sample, len(svcs))
+		begin := time.Now()
+		tick := time.NewTicker(250 * time.Millisecond)
+		defer tick.Stop()
+		turn := 0
+		for range tick.C {
+			if ctx.Ctx.Err() != nil {
+				return CustomRunResult{Message: ctx.Ctx.Err().Error(), TimedOut: true}
 			}
-			return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 12, Message: fmt.Sprintf("ok (%d reqs)", totalReqs)}
-		}
-
-		peak, dur, totalReqs, errReqs, exitCode, serr := s100RunSoakPass(ctx, dir, soakDur)
-		if serr != nil {
-			return CustomRunResult{Message: serr.Error()}
-		}
-		if errReqs > 0 || totalReqs == 0 || exitCode != 0 {
-			return CustomRunResult{
-				Passed:          false,
-				ExitCode:        exitCode,
-				Duration:        dur,
-				PeakRSSBytes:    peak,
-				InvocationCount: 6,
-				Message:         fmt.Sprintf("soak failures: total=%d errs=%d exit=%d", totalReqs, errReqs, exitCode),
+			turn++
+			if turn%4 == 0 {
+				msg := fmt.Sprintf("clip%d", turn)
+				if e := s100SendWSText(ws1, fmt.Sprintf(`{"op":"insert","pos":0,"text":%q,"replica":"soak"}`, msg)); e != nil {
+					return CustomRunResult{Message: e.Error()}
+				}
+				v, e := s100ReadWSFrame(ws2)
+				if e != nil || !strings.Contains(v, msg) {
+					return CustomRunResult{Message: fmt.Sprintf("wrong WebSocket broadcast: %v", e)}
+				}
+			}
+			elapsed := time.Since(begin)
+			if elapsed >= soak/5 {
+				for i, p := range svcs {
+					sampler, yes := p.(s100Sampler)
+					if !yes {
+						return CustomRunResult{Message: "live per-service resource accounting unavailable"}
+					}
+					rss, fd, err := sampler.ResourceSample()
+					if err != nil || rss == 0 || fd < 0 {
+						return CustomRunResult{Message: fmt.Sprintf("%s sampling failed: %v", names[i], err)}
+					}
+					records[i] = append(records[i], s100Sample{rss, fd})
+				}
+			}
+			if elapsed >= soak {
+				break
 			}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 6, Message: fmt.Sprintf("ok (%d reqs)", totalReqs)}
+		stopWork()
+		_ = ws1.Close()
+		_ = ws2.Close()
+		st, jb, e = s98DoAuthRequest(hc, "GET", cluster.gwURL+"/api/jobs/"+job, auth, "")
+		jm, _ = s8ParseJSONObject(jb)
+		if e != nil || st != 200 || jm["state"] != "completed" || fmt.Sprint(jm["output"]) != "42" {
+			return CustomRunResult{Message: "Wasm job did not finish with the expected result (42)"}
+		}
+		if fail.Load() != 0 || ok.Load() == 0 {
+			return CustomRunResult{Message: fmt.Sprintf("HTTP soak failures: %d/%d", fail.Load(), ok.Load()+fail.Load())}
+		}
+		for i, x := range records {
+			if e := s100ResourceTrend(x); e != nil {
+				return CustomRunResult{Message: names[i] + ": " + e.Error()}
+			}
+		}
+		if e = s100DrainGateway(cluster.gw, cluster.gwAddr, jwt); e != nil {
+			return CustomRunResult{Message: "in-flight gateway drain failed: " + e.Error()}
+		}
+		peak, dur, code := cluster.stopGracefully()
+		if code != 0 {
+			return CustomRunResult{Message: fmt.Sprintf("service shutdown exit %d", code), ExitCode: code, PeakRSSBytes: peak, Duration: dur, InvocationCount: 6}
+		}
+		return CustomRunResult{Passed: true, Message: fmt.Sprintf("%ds mixed workload, %d HTTP requests; RSS/FD and drain verified", n, ok.Load()), PeakRSSBytes: peak, Duration: dur, InvocationCount: 6}
 	}
 }
-
 func s100Cases() []TestCase {
 	return []TestCase{
 		{
@@ -739,13 +848,13 @@ func s100Cases() []TestCase {
 		{
 			Name:        "stress_soak_leak_and_graceful_drain",
 			Category:    CategoryStress,
-			Description: "Sustained concurrent PlForge soak (5s vs 500ms) with zero-reset graceful drain and bounded RSS",
+			Description: "5s vs 30s (or 60s) mixed HTTP/WS/Wasm; same-service RSS/descriptor trends; accepted request completed during graceful drain",
 			Timeout:     90 * time.Second,
-			CustomRun:   s100MakeSoak(5 * time.Second),
+			CustomRun:   s100MakeSoak(true),
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 96 * mib64,
 				Scaling: &ScalingSpec{
-					SmallCustomRun: s100MakeSoak(500 * time.Millisecond),
+					SmallCustomRun: s100MakeSoak(false),
 					MaxRatio:       25.0,
 				},
 			},
