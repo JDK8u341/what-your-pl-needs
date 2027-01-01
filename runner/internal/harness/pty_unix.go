@@ -38,13 +38,13 @@ func setUnixWinSize(fd uintptr, cols, rows int) error {
 
 type unixPTYBackend struct {
 	master    *os.File
-	cmd       *exec.Cmd
+	child     *unixChild
 	pid       int
 	killOnce  sync.Once
 	closeOnce sync.Once
 }
 
-func startPTYPlatform(spec suites.PTYRunSpec, cols, rows int) (ptyBackend, error) {
+func startPTYPlatform(ctx context.Context, spec suites.PTYRunSpec, cols, rows int) (ptyBackend, error) {
 	exePath, err := resolveExecutable(spec.Argv[0], spec.CommandBaseDir)
 	if err != nil {
 		return nil, err
@@ -60,30 +60,13 @@ func startPTYPlatform(spec suites.PTYRunSpec, cols, rows int) (ptyBackend, error
 		return nil, fmt.Errorf("set initial winsize: %w", err)
 	}
 
-	cmd := exec.Command(exePath, spec.Argv[1:]...)
-	cmd.Dir = spec.WorkDir
-	cmd.Env = buildEnvList(spec.Env, spec.UnsetEnv)
-	cmd.Stdin = slave
-	cmd.Stdout = slave
-	cmd.Stderr = slave
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setsid:  true,
-		Setctty: true,
-		Ctty:    0,
-	}
-
-	if err := cmd.Start(); err != nil {
+	child, err := startUnixChild(ctx, exePath, spec.Argv[1:], spec.WorkDir, buildEnvList(spec.Env, spec.UnsetEnv), []*os.File{slave, slave, slave}, true)
+	_ = slave.Close()
+	if err != nil {
 		_ = master.Close()
-		_ = slave.Close()
 		return nil, fmt.Errorf("start PTY process %q: %w", exePath, err)
 	}
-	_ = slave.Close()
-
-	return &unixPTYBackend{
-		master: master,
-		cmd:    cmd,
-		pid:    cmd.Process.Pid,
-	}, nil
+	return &unixPTYBackend{master: master, child: child, pid: child.process.Pid}, nil
 }
 
 func (b *unixPTYBackend) Read(p []byte) (int, error) {
@@ -109,47 +92,17 @@ func (b *unixPTYBackend) Resize(cols, rows int) error {
 }
 
 func (b *unixPTYBackend) SignalTerm() error {
-	if b.pid > 0 {
-		_ = syscall.Kill(-b.pid, syscall.SIGTERM)
-		_ = b.cmd.Process.Signal(syscall.SIGTERM)
-	}
+	b.child.signalTerm()
 	return nil
 }
 
 func (b *unixPTYBackend) Kill() error {
-	b.killOnce.Do(func() {
-		if b.pid > 0 {
-			_ = syscall.Kill(-b.pid, syscall.SIGKILL)
-		}
-		if b.cmd.Process != nil {
-			_ = b.cmd.Process.Kill()
-		}
-	})
+	b.killOnce.Do(b.child.kill)
 	return nil
 }
 
 func (b *unixPTYBackend) WaitProcess() (int, uint64, error) {
-	werr := b.cmd.Wait()
-	exitCode := 0
-	if werr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(werr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	var peak uint64
-	if b.cmd.ProcessState != nil {
-		if ru, ok := b.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil && ru.Maxrss > 0 {
-			if runtime.GOOS == "darwin" {
-				peak = uint64(ru.Maxrss)
-			} else {
-				peak = uint64(ru.Maxrss) * 1024
-			}
-		}
-	}
-	return exitCode, peak, werr
+	return b.child.wait()
 }
 
 func (b *unixPTYBackend) ClosePipeReaders() {
@@ -163,7 +116,7 @@ func (b *unixPTYBackend) ClosePipeReaders() {
 // --- ManagedProcess Unix backend (used by net_protocol.go) ---
 
 type unixManagedBackend struct {
-	cmd      *exec.Cmd
+	child    *unixChild
 	pid      int
 	stdinW   *safeWriteCloser
 	stdoutR  *os.File
@@ -171,7 +124,7 @@ type unixManagedBackend struct {
 	killOnce sync.Once
 }
 
-func startManagedPlatform(_ context.Context, spec suites.ManagedProcSpec) (managedProcBackend, error) {
+func startManagedPlatform(ctx context.Context, spec suites.ManagedProcSpec) (managedProcBackend, error) {
 	if len(spec.Argv) == 0 {
 		return nil, fmt.Errorf("empty argv")
 	}
@@ -180,54 +133,11 @@ func startManagedPlatform(_ context.Context, spec suites.ManagedProcSpec) (manag
 		return nil, err
 	}
 
-	stdinR, stdinW, err := os.Pipe()
+	child, stdinW, stdoutR, stderrR, err := startUnixPiped(ctx, exePath, spec.Argv[1:], spec.WorkDir, buildEnvList(spec.Env, spec.UnsetEnv))
 	if err != nil {
-		return nil, fmt.Errorf("stdin pipe: %w", err)
-	}
-	stdoutR, stdoutW, err := os.Pipe()
-	if err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		return nil, fmt.Errorf("stdout pipe: %w", err)
-	}
-	stderrR, stderrW, err := os.Pipe()
-	if err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		return nil, fmt.Errorf("stderr pipe: %w", err)
-	}
-
-	cmd := exec.Command(exePath, spec.Argv[1:]...)
-	cmd.Dir = spec.WorkDir
-	cmd.Env = buildEnvList(spec.Env, spec.UnsetEnv)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Stdin = stdinR
-	cmd.Stdout = stdoutW
-	cmd.Stderr = stderrW
-
-	if err := cmd.Start(); err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
-		_ = stdoutR.Close()
-		_ = stdoutW.Close()
-		_ = stderrR.Close()
-		_ = stderrW.Close()
 		return nil, fmt.Errorf("start %q: %w", exePath, err)
 	}
-
-	_ = stdinR.Close()
-	_ = stdoutW.Close()
-	_ = stderrW.Close()
-
-	return &unixManagedBackend{
-		cmd:     cmd,
-		pid:     cmd.Process.Pid,
-		stdinW:  &safeWriteCloser{f: stdinW},
-		stdoutR: stdoutR,
-		stderrR: stderrR,
-	}, nil
+	return &unixManagedBackend{child: child, pid: child.process.Pid, stdinW: &safeWriteCloser{f: stdinW}, stdoutR: stdoutR, stderrR: stderrR}, nil
 }
 
 func (b *unixManagedBackend) StdoutReader() io.ReadCloser { return b.stdoutR }
@@ -236,51 +146,20 @@ func (b *unixManagedBackend) StdinWriter() io.WriteCloser { return b.stdinW }
 
 func (b *unixManagedBackend) SignalTerm() error {
 	_ = b.stdinW.Close()
-	if b.pid > 0 {
-		_ = syscall.Kill(-b.pid, syscall.SIGTERM)
-	}
-	if b.cmd.Process != nil {
-		_ = b.cmd.Process.Signal(syscall.SIGTERM)
-	}
+	b.child.signalTerm()
 	return nil
 }
 
 func (b *unixManagedBackend) Kill() error {
 	defer b.stdinW.Close()
-	b.killOnce.Do(func() {
-		if b.pid > 0 {
-			_ = syscall.Kill(-b.pid, syscall.SIGKILL)
-		}
-		if b.cmd.Process != nil {
-			_ = b.cmd.Process.Kill()
-		}
-	})
+	b.killOnce.Do(b.child.kill)
 	return nil
 }
 
 func (b *unixManagedBackend) WaitExit() (int, uint64, error) {
-	werr := b.cmd.Wait()
+	code, peak, err := b.child.wait()
 	_ = b.stdinW.Close()
-	exitCode := 0
-	if werr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(werr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-	var peak uint64
-	if b.cmd.ProcessState != nil {
-		if ru, ok := b.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil && ru.Maxrss > 0 {
-			if runtime.GOOS == "darwin" {
-				peak = uint64(ru.Maxrss)
-			} else {
-				peak = uint64(ru.Maxrss) * 1024
-			}
-		}
-	}
-	return exitCode, peak, werr
+	return code, peak, err
 }
 
 func enableRawTerminalForTest() func() {
@@ -307,3 +186,6 @@ func getTerminalSizeForTest() (cols, rows int) {
 	}
 	return int(ws.Col), int(ws.Row)
 }
+
+func (b *unixPTYBackend) PreExecRSSBound() uint64     { return b.child.preExecBound }
+func (b *unixManagedBackend) PreExecRSSBound() uint64 { return b.child.preExecBound }

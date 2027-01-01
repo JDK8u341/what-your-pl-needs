@@ -10,9 +10,11 @@ import (
 	"io"
 	"maps"
 	"os"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/config"
@@ -41,21 +43,25 @@ const (
 
 // CalibrationSample records one probe execution during baseline calibration.
 type CalibrationSample struct {
-	DurationMS   float64 `json:"duration_ms"`
-	PeakRSSBytes uint64  `json:"peak_rss_bytes"`
+	DurationMS           float64 `json:"duration_ms"`
+	PeakRSSBytes         uint64  `json:"peak_rss_bytes"`
+	PeakRSSLowerBytes    *uint64 `json:"peak_rss_lower_bytes,omitempty"`
+	PreExecRSSBoundBytes uint64  `json:"pre_exec_rss_bound_bytes,omitempty"`
 }
 
 // Baseline holds the per-PL baseline resident memory (M_base) and cold-start overhead (T_boot).
 type Baseline struct {
-	Calibrated   bool                `json:"calibrated"`
-	Command      []string            `json:"command,omitempty"`
-	MBaseBytes   uint64              `json:"m_base_bytes"`
-	TBootMS      float64             `json:"t_boot_ms"`
-	TBoot        time.Duration       `json:"-"`
-	Samples      []CalibrationSample `json:"samples,omitempty"`
-	Warning      string              `json:"warning,omitempty"`
-	BuiltID01    bool                `json:"-"`
-	BuiltID01Res *BuildResult        `json:"-"`
+	Calibrated      bool                `json:"calibrated"`
+	Command         []string            `json:"command,omitempty"`
+	MBaseBytes      uint64              `json:"m_base_bytes"`
+	MBaseLowerBytes *uint64             `json:"m_base_lower_bytes,omitempty"`
+	RSSMethod       string              `json:"rss_method,omitempty"`
+	TBootMS         float64             `json:"t_boot_ms"`
+	TBoot           time.Duration       `json:"-"`
+	Samples         []CalibrationSample `json:"samples,omitempty"`
+	Warning         string              `json:"warning,omitempty"`
+	BuiltID01       bool                `json:"-"`
+	BuiltID01Res    *BuildResult        `json:"-"`
 }
 
 // BuildResult records the outcome of the per-challenge build step.
@@ -73,45 +79,50 @@ type BuildResult struct {
 
 // CaseResult records the execution and oracle/stress outcome of a single test case.
 type CaseResult struct {
-	Name            string              `json:"name"`
-	Category        suites.CaseCategory `json:"category"`
-	Gate            int                 `json:"gate"`
-	Passed          bool                `json:"passed"`
-	Skipped         bool                `json:"skipped,omitempty"`
-	Oracle          string              `json:"oracle,omitempty"`
-	ExitCode        int                 `json:"exit_code"`
-	TimedOut        bool                `json:"timed_out,omitempty"`
-	DurationMS      float64             `json:"duration_ms"`
-	Duration        time.Duration       `json:"-"`
-	PeakRSSBytes    uint64              `json:"peak_rss_bytes"`
-	WorkingRSSBytes uint64              `json:"working_rss_bytes"`
-	InvocationCount int                 `json:"invocation_count,omitempty"`
-	ScalingRatio    float64             `json:"scaling_ratio,omitempty"`
-	SmallDurationMS float64             `json:"small_duration_ms,omitempty"`
-	Message         string              `json:"message,omitempty"`
-	ReproDir        string              `json:"repro_dir,omitempty"`
+	Name                 string              `json:"name"`
+	Category             suites.CaseCategory `json:"category"`
+	Gate                 int                 `json:"gate"`
+	Passed               bool                `json:"passed"`
+	Skipped              bool                `json:"skipped,omitempty"`
+	Oracle               string              `json:"oracle,omitempty"`
+	ExitCode             int                 `json:"exit_code"`
+	TimedOut             bool                `json:"timed_out,omitempty"`
+	DurationMS           float64             `json:"duration_ms"`
+	Duration             time.Duration       `json:"-"`
+	PeakRSSBytes         uint64              `json:"peak_rss_bytes"`
+	WorkingRSSBytes      uint64              `json:"working_rss_bytes"`
+	PeakRSSLowerBytes    *uint64             `json:"peak_rss_lower_bytes,omitempty"`
+	WorkingRSSLowerBytes *uint64             `json:"working_rss_lower_bytes,omitempty"`
+	RSSIndeterminate     bool                `json:"rss_indeterminate,omitempty"`
+	InvocationCount      int                 `json:"invocation_count,omitempty"`
+	ScalingRatio         float64             `json:"scaling_ratio,omitempty"`
+	SmallDurationMS      float64             `json:"small_duration_ms,omitempty"`
+	Message              string              `json:"message,omitempty"`
+	ReproDir             string              `json:"repro_dir,omitempty"`
 }
 
 // ChallengeResult aggregates build, Gate 1, Gate 2, and author-reference resource metrics.
 type ChallengeResult struct {
-	ID                  int             `json:"id"`
-	Slug                string          `json:"slug"`
-	Title               string          `json:"title"`
-	Stage               int             `json:"stage"`
-	HostTier            string          `json:"host_tier"`
-	HarnessMode         string          `json:"harness_mode"`
-	DesignPressures     []string        `json:"design_pressures"`
-	Status              ChallengeStatus `json:"status"`
-	Gate1Passed         bool            `json:"gate1_passed"`
-	Gate2Passed         bool            `json:"gate2_passed"`
-	Gate2Skipped        bool            `json:"gate2_skipped"`
-	Build               BuildResult     `json:"build"`
-	Cases               []CaseResult    `json:"cases"`
-	TotalDurationMS     float64         `json:"total_duration_ms"`
-	MaxCaseDurationMS   float64         `json:"max_case_duration_ms"`
-	PeakRSSBytes        uint64          `json:"peak_rss_bytes"`
-	PeakWorkingRSSBytes uint64          `json:"peak_working_rss_bytes"`
-	MaxScalingRatio     float64         `json:"max_scaling_ratio,omitempty"`
+	ID                       int             `json:"id"`
+	Slug                     string          `json:"slug"`
+	Title                    string          `json:"title"`
+	Stage                    int             `json:"stage"`
+	HostTier                 string          `json:"host_tier"`
+	HarnessMode              string          `json:"harness_mode"`
+	DesignPressures          []string        `json:"design_pressures"`
+	Status                   ChallengeStatus `json:"status"`
+	Gate1Passed              bool            `json:"gate1_passed"`
+	Gate2Passed              bool            `json:"gate2_passed"`
+	Gate2Skipped             bool            `json:"gate2_skipped"`
+	Build                    BuildResult     `json:"build"`
+	Cases                    []CaseResult    `json:"cases"`
+	TotalDurationMS          float64         `json:"total_duration_ms"`
+	MaxCaseDurationMS        float64         `json:"max_case_duration_ms"`
+	PeakRSSBytes             uint64          `json:"peak_rss_bytes"`
+	PeakWorkingRSSBytes      uint64          `json:"peak_working_rss_bytes"`
+	MaxScalingRatio          float64         `json:"max_scaling_ratio,omitempty"`
+	PeakRSSLowerBytes        *uint64         `json:"peak_rss_lower_bytes,omitempty"`
+	PeakWorkingRSSLowerBytes *uint64         `json:"peak_working_rss_lower_bytes,omitempty"`
 }
 
 // RunOptions configures how the Runner executes suites.
@@ -203,6 +214,12 @@ func (r *Runner) BuildChallenge(ctx context.Context, id int, slug string) BuildR
 // calibration works cleanly on a fresh/empty build_dir (and cached so #01 is not rebuilt twice).
 func (r *Runner) Calibrate(ctx context.Context) (Baseline, error) {
 	var b Baseline
+	if runtime.GOOS == "linux" {
+		b.RSSMethod = "linux-bounded-launcher"
+		if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+			b.RSSMethod = "linux-direct-wait4-uncertain"
+		}
+	}
 	vars := r.Config.VarsFor(1, "mininl")
 
 	var build01Err string
@@ -229,6 +246,7 @@ func (r *Runner) Calibrate(ctx context.Context) (Baseline, error) {
 	b.Command = cmd
 	stdinBytes := []byte(r.Config.Lifecycle.CalibrateStdin)
 	rssSamples := make([]uint64, 0, DefaultCalibrationRuns)
+	rssLowerSamples := make([]uint64, 0, DefaultCalibrationRuns)
 	durSamples := make([]time.Duration, 0, DefaultCalibrationRuns)
 
 	for i := 0; i < DefaultCalibrationRuns; i++ {
@@ -257,14 +275,19 @@ func (r *Runner) Calibrate(ctx context.Context) (Baseline, error) {
 			return b, fmt.Errorf("%s", b.Warning)
 		}
 		rssSamples = append(rssSamples, res.PeakRSSBytes)
+		lower := rssLower(res.PeakRSSBytes, res.PreExecRSSBoundBytes)
+		rssLowerSamples = append(rssLowerSamples, lower)
 		durSamples = append(durSamples, res.Duration)
 		b.Samples = append(b.Samples, CalibrationSample{
-			DurationMS:   durationMS(res.Duration),
-			PeakRSSBytes: res.PeakRSSBytes,
+			DurationMS:           durationMS(res.Duration),
+			PeakRSSBytes:         res.PeakRSSBytes,
+			PeakRSSLowerBytes:    lowerIfUncertain(lower, res.PeakRSSBytes),
+			PreExecRSSBoundBytes: res.PreExecRSSBoundBytes,
 		})
 	}
 
 	b.MBaseBytes = medianUint64(rssSamples)
+	b.MBaseLowerBytes = lowerIfUncertain(medianUint64(rssLowerSamples), b.MBaseBytes)
 	b.TBoot = medianDuration(durSamples)
 	b.TBootMS = durationMS(b.TBoot)
 	b.Calibrated = true
@@ -473,23 +496,25 @@ func (r *Runner) writeCaseRepro(s suites.ChallengeSuite, caseName string, cr Cas
 		return ""
 	}
 	meta := ReproMeta{
-		ChallengeID:      s.ID,
-		Slug:             s.Slug,
-		CaseName:         caseName,
-		Category:         string(art.tc.Category),
-		Gate:             cr.Gate,
-		Command:          art.argv,
-		EnvOverrides:     art.tc.Env,
-		UnsetEnv:         art.tc.UnsetEnv,
-		ExitCode:         cr.ExitCode,
-		DurationMS:       cr.DurationMS,
-		PeakRSSBytes:     cr.PeakRSSBytes,
-		TimedOut:         cr.TimedOut,
-		Oracle:           cr.Oracle,
-		FailureReason:    cr.Message,
-		InvocationCount:  cr.InvocationCount,
-		FailedInvocation: art.failedInvocation,
-		StdinStreamed:    art.tc.StdinGen != nil,
+		ChallengeID:       s.ID,
+		Slug:              s.Slug,
+		CaseName:          caseName,
+		Category:          string(art.tc.Category),
+		Gate:              cr.Gate,
+		Command:           art.argv,
+		EnvOverrides:      art.tc.Env,
+		UnsetEnv:          art.tc.UnsetEnv,
+		ExitCode:          cr.ExitCode,
+		DurationMS:        cr.DurationMS,
+		PeakRSSBytes:      cr.PeakRSSBytes,
+		PeakRSSLowerBytes: cr.PeakRSSLowerBytes,
+		RSSIndeterminate:  cr.RSSIndeterminate,
+		TimedOut:          cr.TimedOut,
+		Oracle:            cr.Oracle,
+		FailureReason:     cr.Message,
+		InvocationCount:   cr.InvocationCount,
+		FailedInvocation:  art.failedInvocation,
+		StdinStreamed:     art.tc.StdinGen != nil,
 	}
 
 	bundle := ReproBundle{
@@ -633,6 +658,16 @@ func (r *Runner) runSingleCaseInternal(
 			}
 		}()
 
+		var maxBound atomic.Uint64
+		var observedLaunch atomic.Bool
+		observeBound := func(bound uint64) {
+			observedLaunch.Store(true)
+			for old := maxBound.Load(); bound > old; old = maxBound.Load() {
+				if maxBound.CompareAndSwap(old, bound) {
+					break
+				}
+			}
+		}
 		cctx := suites.CustomRunContext{
 			Ctx:            ctxCase,
 			BaseCmd:        append([]string(nil), baseCmd...),
@@ -665,6 +700,9 @@ func (r *Runner) runSingleCaseInternal(
 					Stdin:          stdin,
 					Timeout:        effTimeout,
 				})
+				if pRes.StartErr == nil {
+					observeBound(pRes.PreExecRSSBoundBytes)
+				}
 				return suites.SubprocessOutcome{
 					ExitCode:     pRes.ExitCode,
 					Stdout:       pRes.Stdout,
@@ -691,6 +729,7 @@ func (r *Runner) runSingleCaseInternal(
 				if err != nil {
 					return nil, err
 				}
+				observeBound(backendRSSBound(mp.backend))
 				managedMu.Lock()
 				managedProcs = append(managedProcs, mp)
 				managedMu.Unlock()
@@ -715,7 +754,11 @@ func (r *Runner) runSingleCaseInternal(
 				if resolved.Timeout <= 0 || resolved.Timeout > rem {
 					resolved.Timeout = rem
 				}
-				return RunPTY(ctxCase, resolved)
+				out := RunPTY(ctxCase, resolved)
+				if out.StartErr == nil {
+					observeBound(out.PreExecRSSBoundBytes)
+				}
+				return out
 			},
 			EnsureCCompiler:   EnsureCCompiler,
 			BuildCFixtureExec: BuildCFixtureExec,
@@ -727,8 +770,11 @@ func (r *Runner) runSingleCaseInternal(
 		cr.TimedOut = cres.TimedOut || ctxCase.Err() == context.DeadlineExceeded
 		cr.Duration = cres.Duration
 		cr.DurationMS = durationMS(cres.Duration)
-		cr.PeakRSSBytes = cres.PeakRSSBytes
-		cr.WorkingRSSBytes = workingRSS(cres.PeakRSSBytes, baseline.MBaseBytes)
+		bound := maxBound.Load()
+		if !observedLaunch.Load() {
+			bound = unixRSSBoundForCustom()
+		}
+		setCaseRSS(&cr, cres.PeakRSSBytes, rssLower(cres.PeakRSSBytes, bound), baseline)
 		if cres.InvocationCount > 0 {
 			cr.InvocationCount = cres.InvocationCount
 		} else {
@@ -799,8 +845,8 @@ func (r *Runner) runSingleCaseInternal(
 		cr.TimedOut = procRes.TimedOut
 		cr.Duration = procRes.Duration
 		cr.DurationMS = durationMS(procRes.Duration)
-		cr.PeakRSSBytes = procRes.PeakRSSBytes
-		cr.WorkingRSSBytes = workingRSS(procRes.PeakRSSBytes, baseline.MBaseBytes)
+		maxLower := rssLower(procRes.PeakRSSBytes, procRes.PreExecRSSBoundBytes)
+		setCaseRSS(&cr, procRes.PeakRSSBytes, maxLower, baseline)
 
 		anySubTimedOut := false
 		firstTimedOutSubIdx := 0
@@ -851,6 +897,7 @@ func (r *Runner) runSingleCaseInternal(
 					Timeout:        rem,
 				})
 
+				maxLower = max(maxLower, rssLower(subRes.PeakRSSBytes, subRes.PreExecRSSBoundBytes))
 				rec := ReproSubcall{
 					Index:        subIdx,
 					Command:      fullArgv,
@@ -928,8 +975,7 @@ func (r *Runner) runSingleCaseInternal(
 			}
 			cr.Duration = totalDur
 			cr.DurationMS = durationMS(totalDur)
-			cr.PeakRSSBytes = maxPeak
-			cr.WorkingRSSBytes = workingRSS(maxPeak, baseline.MBaseBytes)
+			setCaseRSS(&cr, maxPeak, maxLower, baseline)
 			cr.InvocationCount = 1 + len(subcalls)
 			if anySubTimedOut {
 				cr.TimedOut = true
@@ -947,9 +993,7 @@ func (r *Runner) runSingleCaseInternal(
 	// Enforce spec-declared working RSS ceiling uniformly on Gate 1 cases (Gate 2 enforces after all scaling samples/retries).
 	if tc.Category.Gate() == 1 {
 		if limitWorking := tc.EffectiveMaxWorkingRSSBytes(); limitWorking > 0 {
-			limit := baseline.MBaseBytes + limitWorking
-			if cr.PeakRSSBytes > limit {
-				rssMsg := formatRSSFailure(cr.PeakRSSBytes, cr.WorkingRSSBytes, limit, baseline.MBaseBytes, limitWorking)
+			if rssMsg := checkRSS(&cr, baseline, limitWorking); rssMsg != "" {
 				cr.Passed = false
 				if cr.Message == "" || cr.Message == "ok" {
 					cr.Message = rssMsg
@@ -1001,7 +1045,7 @@ func (r *Runner) runStressCase(
 ) CaseResult {
 	var smallDur time.Duration
 	smallInvCount := 1
-	var maxPeakRSS uint64
+	var maxPeakRSS, maxLowerRSS uint64
 	var rssPeakArt *caseRunArtifacts
 	hasScaling := tc.Stress != nil && tc.Stress.Scaling != nil
 
@@ -1042,6 +1086,7 @@ func (r *Runner) runStressCase(
 		}
 		smallDur = smallRes.Duration
 		smallInvCount = smallRes.InvocationCount
+		maxLowerRSS = max(maxLowerRSS, rssLowerValue(smallRes.PeakRSSLowerBytes, smallRes.PeakRSSBytes))
 		if smallRes.PeakRSSBytes > maxPeakRSS {
 			maxPeakRSS = smallRes.PeakRSSBytes
 			cp := smallArt
@@ -1054,6 +1099,7 @@ func (r *Runner) runStressCase(
 	if !res.Passed {
 		return res
 	}
+	maxLowerRSS = max(maxLowerRSS, rssLowerValue(res.PeakRSSLowerBytes, res.PeakRSSBytes))
 	if res.PeakRSSBytes > maxPeakRSS {
 		maxPeakRSS = res.PeakRSSBytes
 		cp := mainArt
@@ -1096,6 +1142,7 @@ func (r *Runner) runStressCase(
 					sRes.ReproDir = r.writeCaseRepro(s, tc.Name, sRes, sArt)
 					return sRes
 				}
+				maxLowerRSS = max(maxLowerRSS, rssLowerValue(sRes.PeakRSSLowerBytes, sRes.PeakRSSBytes))
 				if sRes.PeakRSSBytes > maxPeakRSS {
 					maxPeakRSS = sRes.PeakRSSBytes
 					cp := sArt
@@ -1109,6 +1156,7 @@ func (r *Runner) runStressCase(
 				}
 				smallSamples = append(smallSamples, sRes.Duration)
 				largeSamples = append(largeSamples, lRes.Duration)
+				maxLowerRSS = max(maxLowerRSS, rssLowerValue(lRes.PeakRSSLowerBytes, lRes.PeakRSSBytes))
 				if lRes.PeakRSSBytes > maxPeakRSS {
 					maxPeakRSS = lRes.PeakRSSBytes
 					cp := lArt
@@ -1138,16 +1186,14 @@ func (r *Runner) runStressCase(
 	}
 
 	// Update PeakRSS / WorkingRSS to the maximum seen across ALL primary, subcall, small, and retry runs.
-	res.PeakRSSBytes = maxPeakRSS
-	res.WorkingRSSBytes = workingRSS(maxPeakRSS, baseline.MBaseBytes)
+	setCaseRSS(&res, maxPeakRSS, maxLowerRSS, baseline)
 
 	// Gate 2b: Peak RSS ceiling: PeakRSS <= M_base + M_working (checked AFTER all sampling & retries!).
 	rssExceeded := false
 	if limitWorking > 0 {
-		limit := baseline.MBaseBytes + limitWorking
-		if res.PeakRSSBytes > limit {
+		if rssMsg := checkRSS(&res, baseline, limitWorking); rssMsg != "" {
 			rssExceeded = true
-			failures = append(failures, formatRSSFailure(res.PeakRSSBytes, res.WorkingRSSBytes, limit, baseline.MBaseBytes, limitWorking))
+			failures = append(failures, rssMsg)
 		}
 	}
 
@@ -1224,12 +1270,12 @@ func updateChallengeMetrics(cr *ChallengeResult, res CaseResult) {
 	if res.DurationMS > cr.MaxCaseDurationMS {
 		cr.MaxCaseDurationMS = res.DurationMS
 	}
-	if res.PeakRSSBytes > cr.PeakRSSBytes {
-		cr.PeakRSSBytes = res.PeakRSSBytes
-	}
-	if res.WorkingRSSBytes > cr.PeakWorkingRSSBytes {
-		cr.PeakWorkingRSSBytes = res.WorkingRSSBytes
-	}
+	peakLower := max(rssLowerValue(cr.PeakRSSLowerBytes, cr.PeakRSSBytes), rssLowerValue(res.PeakRSSLowerBytes, res.PeakRSSBytes))
+	cr.PeakRSSBytes = max(cr.PeakRSSBytes, res.PeakRSSBytes)
+	cr.PeakRSSLowerBytes = lowerIfUncertain(peakLower, cr.PeakRSSBytes)
+	workLower := max(rssLowerValue(cr.PeakWorkingRSSLowerBytes, cr.PeakWorkingRSSBytes), rssLowerValue(res.WorkingRSSLowerBytes, res.WorkingRSSBytes))
+	cr.PeakWorkingRSSBytes = max(cr.PeakWorkingRSSBytes, res.WorkingRSSBytes)
+	cr.PeakWorkingRSSLowerBytes = lowerIfUncertain(workLower, cr.PeakWorkingRSSBytes)
 	if res.ScalingRatio > cr.MaxScalingRatio {
 		cr.MaxScalingRatio = res.ScalingRatio
 	}
