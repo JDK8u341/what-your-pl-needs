@@ -16,6 +16,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/JDK8u341/what-your-pl-needs/runner/internal/maelstrom"
 )
 
 func init() {
@@ -346,11 +348,7 @@ func (p *s7FaultProxy) pipe(dir string, src, dst net.Conn) {
 
 // --- Maelstrom JSON-over-stdio Cluster (Mode A) ---
 
-type s7MaelstromMsg struct {
-	Src  string         `json:"src"`
-	Dest string         `json:"dest"`
-	Body map[string]any `json:"body"`
-}
+type s7MaelstromMsg = maelstrom.Message
 
 // Message IDs are scoped to their sender, not globally unique across nodes.
 type s7ClientReplyKey struct {

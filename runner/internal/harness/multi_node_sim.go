@@ -13,15 +13,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/JDK8u341/what-your-pl-needs/runner/internal/maelstrom"
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/suites"
 )
 
 // MaelstromMessage represents the standard Maelstrom JSON-over-stdio message envelope.
-type MaelstromMessage struct {
-	Src  string         `json:"src"`
-	Dest string         `json:"dest"`
-	Body map[string]any `json:"body"`
-}
+type MaelstromMessage = maelstrom.Message
 
 // Message IDs are scoped to their sender, not globally unique across nodes.
 type clientReplyKey struct {
