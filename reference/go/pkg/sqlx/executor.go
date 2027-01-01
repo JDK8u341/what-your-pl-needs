@@ -1430,7 +1430,15 @@ func (o *sortOp) Open() error {
 		}
 		ks := make([]Value, len(o.plan.OrderBy))
 		for i, ob := range o.plan.OrderBy {
-			v, err := o.ec.eval(ob.Expr, cs, r)
+			keySchema, keyRow := cs, r
+			if o.plan.Visible != nil {
+				keySchema = o.plan.KeySchemas[i]
+				keyRow = make(Row, len(o.plan.KeyIndices[i]))
+				for j, idx := range o.plan.KeyIndices[i] {
+					keyRow[j] = r[idx]
+				}
+			}
+			v, err := o.ec.eval(ob.Expr, keySchema, keyRow)
 			if err != nil {
 				return err
 			}
@@ -1468,6 +1476,9 @@ func (o *sortOp) Open() error {
 	o.rows = make([]Row, len(items))
 	for i, it := range items {
 		o.rows[i] = it.row
+		if o.plan.Visible != nil {
+			o.rows[i] = it.row[:len(o.plan.Visible)]
+		}
 	}
 	o.pos = 0
 	return nil

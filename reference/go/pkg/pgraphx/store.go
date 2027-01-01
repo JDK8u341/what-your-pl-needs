@@ -1139,8 +1139,28 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 		}
 	}
 	propKeys = nil
+	// The complete imported ID dictionary was needed for duplicate checks.
+	// After publishing nodes, the disk index is authoritative. Retain only
+	// a bounded recent lookup cache during edge ingest so the dictionary
+	// does not compete with the edge sort buffers.
+	idToNID = nil
 	runtime.GC()
 	debug.FreeOSMemory()
+	const nidCacheLimit = 4096
+	edgeNIDs := make(map[string]uint32, nidCacheLimit)
+	lookupEdgeNID := func(id string) (uint32, bool, error) {
+		if nid, ok := edgeNIDs[id]; ok {
+			return nid, true, nil
+		}
+		nid, found, e := db.LookupNID(id)
+		if e == nil && found {
+			if len(edgeNIDs) >= nidCacheLimit {
+				clear(edgeNIDs)
+			}
+			edgeNIDs[id] = nid
+		}
+		return nid, found, e
+	}
 
 	// Stream edges, intern edge type names, sort by uNID for out_adj and vNID for in_adj
 	typeMap := mapx.NewStringMap[uint32]()
@@ -1157,32 +1177,36 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 
 	var edges []importEdgeRec
 	var edgePropsArena []byte
+	// Reuse identical encoded properties in the temporary bulk-load arena.
+	// Bound this cache so high-cardinality user data cannot make the cache
+	// itself proportional to the number of distinct edge properties.
+	type propLocation struct{ off, size uint32 }
+	propLocations := make(map[string]propLocation)
+	const maxInternedProps = 1024
 	var edgeSeq uint32
 	emptyProps := []byte("{}")
 	addEdgeRecord := func(fromID, toID, edgeType string, propsRaw []byte) error {
-		u, ok1 := idToNID.Get(fromID)
-		if !ok1 {
-			var found bool
-			var lerr error
-			u, found, lerr = db.LookupNID(fromID)
-			if lerr != nil || !found {
-				return errors.New("pgraphx: edge from unknown node: " + fromID)
-			}
+		u, found, e := lookupEdgeNID(fromID)
+		if e != nil || !found {
+			return errors.New("pgraphx: edge from unknown node: " + fromID)
 		}
-		v, ok2 := idToNID.Get(toID)
-		if !ok2 {
-			var found bool
-			var lerr error
-			v, found, lerr = db.LookupNID(toID)
-			if lerr != nil || !found {
-				return errors.New("pgraphx: edge to unknown node: " + toID)
-			}
+		v, found, e := lookupEdgeNID(toID)
+		if e != nil || !found {
+			return errors.New("pgraphx: edge to unknown node: " + toID)
 		}
+
 		var propOff, propLen uint32
 		if len(propsRaw) > 0 && string(propsRaw) != "{}" {
-			propOff = uint32(len(edgePropsArena))
-			propLen = uint32(len(propsRaw))
-			edgePropsArena = append(edgePropsArena, propsRaw...)
+			if loc, ok := propLocations[string(propsRaw)]; ok {
+				propOff, propLen = loc.off, loc.size
+			} else {
+				propOff = uint32(len(edgePropsArena))
+				propLen = uint32(len(propsRaw))
+				edgePropsArena = append(edgePropsArena, propsRaw...)
+				if len(propLocations) < maxInternedProps {
+					propLocations[string(propsRaw)] = propLocation{propOff, propLen}
+				}
+			}
 		}
 		edges = append(edges, importEdgeRec{
 			uNID:    u,
@@ -1256,8 +1280,9 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 	if err != nil {
 		return 0, 0, err
 	}
-	idToNID = nil
+	edgeNIDs = nil
 	typeMap = nil
+	propLocations = nil
 	runtime.GC()
 	debug.FreeOSMemory()
 	edgeCount = len(edges)

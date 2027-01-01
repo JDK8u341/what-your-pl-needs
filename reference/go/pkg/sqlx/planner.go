@@ -26,7 +26,7 @@ type SeqScanPlan struct {
 	Cols  []BoundCol
 }
 
-func (*SeqScanPlan) isPlan() {}
+func (*SeqScanPlan) isPlan()                    {}
 func (p *SeqScanPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *SeqScanPlan) ExplainLines(indent int, out *[]string) {
 	pad := strings.Repeat("  ", indent)
@@ -34,14 +34,14 @@ func (p *SeqScanPlan) ExplainLines(indent int, out *[]string) {
 }
 
 type IndexScanPlan struct {
-	Table   *TableMeta
-	Alias   string
-	Index   *IndexMeta
-	Lookup  Value
-	Cols    []BoundCol
+	Table  *TableMeta
+	Alias  string
+	Index  *IndexMeta
+	Lookup Value
+	Cols   []BoundCol
 }
 
-func (*IndexScanPlan) isPlan() {}
+func (*IndexScanPlan) isPlan()                    {}
 func (p *IndexScanPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *IndexScanPlan) ExplainLines(indent int, out *[]string) {
 	pad := strings.Repeat("  ", indent)
@@ -53,7 +53,7 @@ type SubqueryScanPlan struct {
 	Cols []BoundCol
 }
 
-func (*SubqueryScanPlan) isPlan() {}
+func (*SubqueryScanPlan) isPlan()                    {}
 func (p *SubqueryScanPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *SubqueryScanPlan) ExplainLines(indent int, out *[]string) {
 	pad := strings.Repeat("  ", indent)
@@ -63,7 +63,7 @@ func (p *SubqueryScanPlan) ExplainLines(indent int, out *[]string) {
 
 type EmptyRowPlan struct{}
 
-func (*EmptyRowPlan) isPlan() {}
+func (*EmptyRowPlan) isPlan()                  {}
 func (*EmptyRowPlan) OutputSchema() []BoundCol { return nil }
 func (*EmptyRowPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Values (1 empty row)")
@@ -74,7 +74,7 @@ type FilterPlan struct {
 	Pred  Expr
 }
 
-func (*FilterPlan) isPlan() {}
+func (*FilterPlan) isPlan()                    {}
 func (p *FilterPlan) OutputSchema() []BoundCol { return p.Child.OutputSchema() }
 func (p *FilterPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Filter")
@@ -91,7 +91,7 @@ type HashJoinPlan struct {
 	Cols     []BoundCol
 }
 
-func (*HashJoinPlan) isPlan() {}
+func (*HashJoinPlan) isPlan()                    {}
 func (p *HashJoinPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *HashJoinPlan) ExplainLines(indent int, out *[]string) {
 	jt := "INNER"
@@ -104,14 +104,14 @@ func (p *HashJoinPlan) ExplainLines(indent int, out *[]string) {
 }
 
 type NestedLoopJoinPlan struct {
-	Type JoinType
-	Left PlanNode
+	Type  JoinType
+	Left  PlanNode
 	Right PlanNode
-	On   Expr
-	Cols []BoundCol
+	On    Expr
+	Cols  []BoundCol
 }
 
-func (*NestedLoopJoinPlan) isPlan() {}
+func (*NestedLoopJoinPlan) isPlan()                    {}
 func (p *NestedLoopJoinPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *NestedLoopJoinPlan) ExplainLines(indent int, out *[]string) {
 	jt := "INNER"
@@ -136,7 +136,7 @@ type HashAggregatePlan struct {
 	Cols    []BoundCol
 }
 
-func (*HashAggregatePlan) isPlan() {}
+func (*HashAggregatePlan) isPlan()                    {}
 func (p *HashAggregatePlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *HashAggregatePlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"HashAggregate (groups="+coreio.FormatIntDecimal(int64(len(p.GroupBy)))+")")
@@ -149,7 +149,7 @@ type ProjectPlan struct {
 	Cols  []BoundCol
 }
 
-func (*ProjectPlan) isPlan() {}
+func (*ProjectPlan) isPlan()                    {}
 func (p *ProjectPlan) OutputSchema() []BoundCol { return p.Cols }
 func (p *ProjectPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Project")
@@ -160,7 +160,7 @@ type DistinctPlan struct {
 	Child PlanNode
 }
 
-func (*DistinctPlan) isPlan() {}
+func (*DistinctPlan) isPlan()                    {}
 func (p *DistinctPlan) OutputSchema() []BoundCol { return p.Child.OutputSchema() }
 func (p *DistinctPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Distinct")
@@ -170,10 +170,20 @@ func (p *DistinctPlan) ExplainLines(indent int, out *[]string) {
 type SortPlan struct {
 	Child   PlanNode
 	OrderBy []OrderItem
+	// Nonprojected ORDER BY source columns can be carried through physical
+	// projection as hidden keys. They are never returned to the caller.
+	Visible    []BoundCol
+	KeySchemas [][]BoundCol
+	KeyIndices [][]int
 }
 
 func (*SortPlan) isPlan() {}
-func (p *SortPlan) OutputSchema() []BoundCol { return p.Child.OutputSchema() }
+func (p *SortPlan) OutputSchema() []BoundCol {
+	if p.Visible != nil {
+		return p.Visible
+	}
+	return p.Child.OutputSchema()
+}
 func (p *SortPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Sort")
 	p.Child.ExplainLines(indent+1, out)
@@ -185,7 +195,7 @@ type LimitPlan struct {
 	Offset int64
 }
 
-func (*LimitPlan) isPlan() {}
+func (*LimitPlan) isPlan()                    {}
 func (p *LimitPlan) OutputSchema() []BoundCol { return p.Child.OutputSchema() }
 func (p *LimitPlan) ExplainLines(indent int, out *[]string) {
 	*out = append(*out, strings.Repeat("  ", indent)+"Limit")
@@ -565,12 +575,74 @@ func (p *Planner) PlanSelect(st *SelectStmt, outerSchema []BoundCol) (PlanNode, 
 
 	if len(st.OrderBy) > 0 {
 		outSchema := root.OutputSchema()
-		for _, ob := range st.OrderBy {
-			if err := validateExprBound(ob.Expr, outSchema, fullSchema); err != nil {
-				return nil, err
+		sp := &SortPlan{Child: root, OrderBy: st.OrderBy}
+		if project, ok := root.(*ProjectPlan); ok && !hasAgg && !st.Distinct {
+			// Resolve each ORDER BY column against the visible SELECT schema
+			// first, then against the source schema. Build each key's own
+			// binding view so hidden y.id cannot make visible x.id ambiguous
+			// in a separate ORDER BY id key.
+			visible := append([]BoundCol{}, outSchema...)
+			schemas := make([][]BoundCol, len(st.OrderBy))
+			indexes := make([][]int, len(st.OrderBy))
+			hidden := make(map[int]int)
+			for ki, ob := range st.OrderBy {
+				var refs []*ColRefExpr
+				collectExprColRefs(ob.Expr, &refs)
+				seen := make(map[[2]string]bool)
+				for _, r := range refs {
+					key := [2]string{strings.ToLower(r.Table), strings.ToLower(r.Col)}
+					if seen[key] {
+						continue
+					}
+					seen[key] = true
+					idx, e := resolveColIndex(visible, r.Table, r.Col)
+					if e != nil {
+						si, se := resolveColIndex(fullSchema, r.Table, r.Col)
+						if se != nil {
+							if _, oe := resolveColIndex(outerSchema, r.Table, r.Col); oe == nil {
+								continue
+							}
+							return nil, e
+						}
+						var exists bool
+						idx, exists = hidden[si]
+						if !exists {
+							idx = len(project.Cols)
+							sc := fullSchema[si]
+							project.Cols = append(project.Cols, sc)
+							project.Items = append(project.Items, SelectItem{Expr: &ColRefExpr{Table: sc.Table, Col: sc.Name}})
+							hidden[si] = idx
+						}
+					}
+					// If two differently-qualified references refer to the same
+					// column, only one binding is needed for both.
+					duplicate := false
+					for _, prev := range indexes[ki] {
+						if prev == idx {
+							duplicate = true
+							break
+						}
+					}
+					if duplicate {
+						continue
+					}
+					indexes[ki] = append(indexes[ki], idx)
+					schemas[ki] = append(schemas[ki], project.Cols[idx])
+				}
+			}
+			if len(hidden) > 0 {
+				sp.Visible = visible
+				sp.KeySchemas = schemas
+				sp.KeyIndices = indexes
+			}
+		} else {
+			for _, ob := range st.OrderBy {
+				if err := validateExprBound(ob.Expr, outSchema, fullSchema); err != nil {
+					return nil, err
+				}
 			}
 		}
-		root = &SortPlan{Child: root, OrderBy: st.OrderBy}
+		root = sp
 	}
 
 	if st.HasLimit {
