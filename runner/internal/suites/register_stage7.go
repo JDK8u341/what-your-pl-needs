@@ -372,41 +372,43 @@ type s7SimNode struct {
 }
 
 type s7ClusterStats struct {
-	MessagesSent          uint64
-	InterNodeMessagesSent uint64
-	MessagesDelivered     uint64
-	MessagesDropped       uint64
-	MessagesDuped         uint64
-	InvocationCount       int
-	PeakRSSBytes          uint64
-	WorkloadDuration      time.Duration
+	MessagesSent             uint64
+	InterNodeMessagesSent    uint64
+	MessagesDelivered        uint64
+	MessagesDropped          uint64
+	PartitionMessagesDropped uint64
+	MessagesDuped            uint64
+	InvocationCount          int
+	PeakRSSBytes             uint64
+	WorkloadDuration         time.Duration
 }
 
 type s7Cluster struct {
-	ctx           CustomRunContext
-	nodeIDs       []string
-	nodeArgv      func(nodeID, nodeDir string) []string
-	workDir       string
-	mu            sync.Mutex
-	nodes         map[string]*s7SimNode
-	rng           *s7SplitMix64
-	partitions    map[string]int
-	partActive    bool
-	asymDrops     map[string]float64
-	nemesis       s7NemesisCfg
-	pendingRPCs   map[s7ClientReplyKey]chan s7MaelstromMsg
-	nextMsgID     atomic.Int64
-	maxPeakRSS    uint64
-	invocations   int
-	workloadStart time.Time
-	workloadEnd   time.Time
-	closed        bool
-	msgsSent      atomic.Uint64
-	interNodeSent atomic.Uint64
-	msgsDelivered atomic.Uint64
-	msgsDropped   atomic.Uint64
-	msgsDuped     atomic.Uint64
-	wg            sync.WaitGroup
+	ctx              CustomRunContext
+	nodeIDs          []string
+	nodeArgv         func(nodeID, nodeDir string) []string
+	workDir          string
+	mu               sync.Mutex
+	nodes            map[string]*s7SimNode
+	rng              *s7SplitMix64
+	partitions       map[string]int
+	partActive       bool
+	asymDrops        map[string]float64
+	nemesis          s7NemesisCfg
+	pendingRPCs      map[s7ClientReplyKey]chan s7MaelstromMsg
+	nextMsgID        atomic.Int64
+	maxPeakRSS       uint64
+	invocations      int
+	workloadStart    time.Time
+	workloadEnd      time.Time
+	closed           bool
+	msgsSent         atomic.Uint64
+	interNodeSent    atomic.Uint64
+	msgsDelivered    atomic.Uint64
+	msgsDropped      atomic.Uint64
+	partitionDropped atomic.Uint64
+	msgsDuped        atomic.Uint64
+	wg               sync.WaitGroup
 }
 
 func s7NewCluster(ctx CustomRunContext, numNodes int, seed uint64, nodeArgv func(nodeID, nodeDir string) []string, nemesis s7NemesisCfg) (*s7Cluster, error) {
@@ -572,6 +574,7 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		g1, ok1 := c.partitions[msg.Src]
 		g2, ok2 := c.partitions[msg.Dest]
 		if !ok1 || !ok2 || g1 != g2 {
+			c.partitionDropped.Add(1)
 			c.mu.Unlock()
 			c.msgsDropped.Add(1)
 			return
@@ -672,26 +675,47 @@ func (c *s7Cluster) SetNemesis(cfg s7NemesisCfg) {
 	c.mu.Unlock()
 }
 
-func (c *s7Cluster) KillNode(id string) error {
+// killNode records the actual managed-process exit. Merely marking a node
+// unavailable in the router is not evidence that the tested process crashed.
+func (c *s7Cluster) killNode(id string) (SubprocessOutcome, bool, error) {
 	c.mu.Lock()
 	node, ok := c.nodes[id]
 	if !ok || !node.alive || node.proc == nil {
 		c.mu.Unlock()
-		return nil
+		return SubprocessOutcome{}, false, nil
 	}
 	node.alive = false
 	proc := node.proc
 	node.proc = nil
 	c.mu.Unlock()
 
-	_ = proc.Kill()
+	killErr := proc.Kill()
 	out := proc.Wait(2 * time.Second)
 	c.mu.Lock()
 	if out.PeakRSSBytes > c.maxPeakRSS {
 		c.maxPeakRSS = out.PeakRSSBytes
 	}
 	c.mu.Unlock()
-	return nil
+	return out, true, killErr
+}
+
+func (c *s7Cluster) KillNode(id string) error {
+	_, _, err := c.killNode(id)
+	return err
+}
+
+// CrashNode is the checked variant used when passing a test requires proof
+// that a live node was killed and exited abnormally (SIGKILL on Unix,
+// TerminateProcess on Windows), not a no-op or a graceful shutdown.
+func (c *s7Cluster) CrashNode(id string) (SubprocessOutcome, error) {
+	out, wasLive, err := c.killNode(id)
+	if err != nil {
+		return out, fmt.Errorf("kill %s: %w", id, err)
+	}
+	if !wasLive || out.StartErr != nil || out.TimedOut || out.ExitCode == 0 {
+		return out, fmt.Errorf("crash %s not confirmed: live=%v exit=%d timeout=%v err=%v", id, wasLive, out.ExitCode, out.TimedOut, out.StartErr)
+	}
+	return out, nil
 }
 
 func (c *s7Cluster) RestartNode(id string) error {
@@ -778,14 +802,15 @@ func (c *s7Cluster) Stats() s7ClusterStats {
 		dur = end.Sub(c.workloadStart)
 	}
 	return s7ClusterStats{
-		MessagesSent:          c.msgsSent.Load(),
-		InterNodeMessagesSent: c.interNodeSent.Load(),
-		MessagesDelivered:     c.msgsDelivered.Load(),
-		MessagesDropped:       c.msgsDropped.Load(),
-		MessagesDuped:         c.msgsDuped.Load(),
-		InvocationCount:       c.invocations,
-		PeakRSSBytes:          c.maxPeakRSS,
-		WorkloadDuration:      dur,
+		MessagesSent:             c.msgsSent.Load(),
+		InterNodeMessagesSent:    c.interNodeSent.Load(),
+		MessagesDelivered:        c.msgsDelivered.Load(),
+		MessagesDropped:          c.msgsDropped.Load(),
+		PartitionMessagesDropped: c.partitionDropped.Load(),
+		MessagesDuped:            c.msgsDuped.Load(),
+		InvocationCount:          c.invocations,
+		PeakRSSBytes:             c.maxPeakRSS,
+		WorkloadDuration:         dur,
 	}
 }
 
