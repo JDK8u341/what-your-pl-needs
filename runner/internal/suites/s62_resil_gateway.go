@@ -537,9 +537,21 @@ func s62RunStressScaled(totalReqs int) func(CustomRunContext) CustomRunResult {
 		start := time.Now()
 		var failHalf atomic.Bool
 		var halfProbeHits atomic.Int64
+		var gateMu sync.Mutex
+		var probeGate chan struct{}
 		upAddr, stopUp, err := s61StartMockHTTP(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/cb/probe" {
 				halfProbeHits.Add(1)
+				gateMu.Lock()
+				gate := probeGate
+				gateMu.Unlock()
+				if gate != nil {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return
+					}
+				}
 			}
 			if r.URL.Path == "/cb/fail" || (r.URL.Path == "/cb/probe" && failHalf.Load()) {
 				w.WriteHeader(503)
@@ -593,52 +605,93 @@ max_retries = 0
 		}
 		base := "http://" + addr
 
-		// Trip CB once and verify single probe cycle
-		for i := 0; i < 3; i++ {
-			_, _, _ = s62HTTPDo("GET", base+"/cb/fail", nil)
-		}
-		_, _, _ = s62HTTPDo("POST", base+"/_clock/advance", []byte(`{"ms":1000}`))
-		failHalf.Store(false)
-		halfProbeHits.Store(0)
-
 		tr := &http.Transport{MaxIdleConnsPerHost: 64}
+		defer tr.CloseIdleConnections()
 		cl := &http.Client{Transport: tr, Timeout: 5 * time.Second}
 		var healthyFail atomic.Int64
-		var wg sync.WaitGroup
-		workers := 16
-		perW := totalReqs / workers
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for i := 0; i < perW; i++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+		cycles := totalReqs / 50
+		if cycles < 2 {
+			cycles = 2
+		}
+		cycleErr := ""
+		for cycle := 0; cycle < cycles && cycleErr == ""; cycle++ {
+			failHalf.Store(false)
+			for i := 0; i < 3; i++ {
+				st, _, e := s62HTTPDo("GET", base+"/cb/fail", nil)
+				if e != nil || st != 503 {
+					cycleErr = fmt.Sprintf("trip %d: status=%d err=%v", i, st, e)
+				}
+			}
+			if cycleErr != "" {
+				break
+			}
+			st, _, e := s62HTTPDo("POST", base+"/_clock/advance", []byte(`{"ms":1000}`))
+			if e != nil || st != 200 {
+				cycleErr = "clock advance failed"
+				break
+			}
+			halfProbeHits.Store(0)
+			gate := make(chan struct{})
+			gateMu.Lock()
+			probeGate = gate
+			gateMu.Unlock()
+			var probes sync.WaitGroup
+			var okCnt, rejCnt atomic.Int64
+			for i := 0; i < 50; i++ {
+				probes.Add(1)
+				go func() {
+					defer probes.Done()
+					r, e := cl.Get(base + "/cb/probe")
+					if e != nil {
 						return
 					}
-					r, err := cl.Get(base + "/healthy/ok")
-					if err != nil || r.StatusCode != 200 {
+					defer r.Body.Close()
+					if r.StatusCode == 200 {
+						okCnt.Add(1)
+					} else if r.StatusCode == 503 {
+						rejCnt.Add(1)
+					}
+				}()
+			}
+			// Concurrent healthy path requests must succeed while the probe is deliberately held open.
+			var healthy sync.WaitGroup
+			for i := cycle; i < totalReqs; i += cycles {
+				healthy.Add(1)
+				go func() {
+					defer healthy.Done()
+					r, e := cl.Get(base + "/healthy/ok")
+					if e != nil || r.StatusCode != 200 {
 						healthyFail.Add(1)
 					}
 					if r != nil {
+						buf, e := io.ReadAll(r.Body)
+						if e != nil || string(buf) != "ok" {
+							healthyFail.Add(1)
+						}
 						r.Body.Close()
 					}
-				}
-			}()
-		}
-		wg.Wait()
-		// Probe recovery
-		var probeOK int
-		r, err := cl.Get(base + "/cb/probe")
-		if err == nil {
-			probeOK = r.StatusCode
-			r.Body.Close()
+				}()
+			}
+			healthy.Wait()
+			dl := time.Now().Add(2 * time.Second)
+			for (rejCnt.Load() < 49 || halfProbeHits.Load() < 1) && time.Now().Before(dl) {
+				time.Sleep(5 * time.Millisecond)
+			}
+			close(gate)
+			probes.Wait()
+			gateMu.Lock()
+			probeGate = nil
+			gateMu.Unlock()
+			if halfProbeHits.Load() != 1 || okCnt.Load() != 1 || rejCnt.Load() != 49 {
+				cycleErr = fmt.Sprintf("cycle %d: probe hits=%d ok=%d rejects=%d", cycle, halfProbeHits.Load(), okCnt.Load(), rejCnt.Load())
+			}
 		}
 		out := s7StopGracefully(proc, 3*time.Second)
-		if healthyFail.Load() > 0 || probeOK != 200 || halfProbeHits.Load() != 1 || out.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("healthyFail=%d probeOK=%d probeHits=%d exit=%d", healthyFail.Load(), probeOK, halfProbeHits.Load(), out.ExitCode)}
+		if healthyFail.Load() != 0 || cycleErr != "" || out.ExitCode != 0 {
+			return CustomRunResult{Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("healthy failures=%d; %s; exit=%d", healthyFail.Load(), cycleErr, out.ExitCode)}
 		}
 		_ = json.Valid(nil)
 		_ = net.IPv4len
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d mixed requests + Half-Open recovery verified", totalReqs)}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d healthy requests concurrent with %d 50-way Half-Open storms; exactly one upstream probe each", totalReqs, cycles)}
 	}
 }

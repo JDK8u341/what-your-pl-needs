@@ -114,7 +114,7 @@ FUNCTION coordinator_commit(coord, tx):
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
 | `smoke` | `cross_shard_atomic_transfer` | 3 shards, 6 accounts (`balance = 1000` each = `6000`); execute cross-shard transfer (`A -= 200, B += 200`) and verify total balance `6000` | `CustomFunc` |
-| `conformance` | `exact_prepare_ok_crash_windows` | Proxy `InterceptRule` catches `PREPARE_OK` from all shards: (a) `SIGKILL` coordinator **before** `DECISION=COMMIT` log -> restart resolves in-doubt locks to `ABORT` on all shards; (b) `SIGKILL` coordinator **after** `DECISION=COMMIT` log (before `DO_COMMIT`) -> restart replays `DO_COMMIT` so all shards commit; **0 torn states** in both windows! | `CustomFunc` |
+| `conformance` | `exact_prepare_ok_crash_windows` | Proxy observes `PREPARE_OK`; the documented fault-point causes an observed abnormal coordinator exit: (a) crash coordinator **before** `DECISION=COMMIT` log -> restart resolves in-doubt locks to `ABORT` on all shards; (b) crash coordinator **after** `DECISION=COMMIT` log (before `DO_COMMIT`) -> restart replays `DO_COMMIT` so all shards commit; **0 torn states** in both windows! | `CustomFunc` |
 | `conformance` | `wound_wait_cross_shard_deadlock` | Concurrent `T1(shard0:A -> shard1:B)` and `T2(shard1:B -> shard0:A)` deadlocking pair -> Wound-Wait deterministically wounds younger transaction, older commits, zero deadlock/hang | `CustomFunc` |
 | `conformance` | `snapshot_isolation_and_no_dirty_reads` | Concurrent reader inspects `/snapshot/all` and `/tx/get` while in-flight/in-doubt transactions run -> zero dirty reads, zero lost updates, invariant total balance preserved | `CustomFunc` |
 | `adversarial` | `shard_abort_and_idempotent_replay` | 1 shard rejects `PREPARE` -> coordinator aborts all shards; duplicate `DO_COMMIT`/`DO_ABORT` RPCs remain idempotent; `stdin` EOF exits `0` | `CustomFunc` |
@@ -122,7 +122,7 @@ FUNCTION coordinator_commit(coord, tx):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_3shard_500_transfers_crash` | 3 shards, 30 accounts (`total = 30,000`), 20 concurrent clients running `N = 50` vs `10N = 500` cross-shard transfers + cross-shard deadlock pairs + both `PRE-COMMIT-LOG` & `POST-COMMIT-LOG` coordinator `SIGKILL` restarts | 0 permanent hangs, 0 torn commits, 0 dirty reads, **exact `total == 30,000`** on every intermediate & final snapshot, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
+| `stress_concurrent_transfers_conservation_invariant` | 3 shards, 30 accounts (`total = 30,000`), 20 concurrent clients running `N = 50` vs `10N = 500` cross-shard transfers with concurrent snapshot polling, followed by separate cross-shard deadlock/isolation and both `PRE-COMMIT-LOG` & `POST-COMMIT-LOG` abnormal coordinator exit/restart fixtures (each scaling leg) | 0 permanent hangs, 0 torn commits, 0 dirty reads, **exact `total == 30,000`** on every polled intermediate & final transfer snapshot, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
 
 ---
 

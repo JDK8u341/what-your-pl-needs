@@ -54,7 +54,7 @@ func s67DeltaCRDT() ChallengeSuite {
 				{
 					Name:               "stress_5node_chaos_delta_convergence",
 					Category:           "stress",
-					Description:        "5-node chaos cluster N=200 vs 10N=2000 CRDT ops under drop=0.2, dup=0.3, reorder=0.2",
+					Description:        "5-node chaos cluster N=200 vs 10N=2000 CRDT ops under partition, jitter/reordering and triple delivery",
 					Timeout:            45 * time.Second,
 					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
@@ -236,7 +236,7 @@ func s67MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		start := time.Now()
 		cl, err := s7NewCluster(ctx, 5, 9001, func(nodeID, _ string) []string {
 			return []string{"serve"}
-		}, s7NemesisCfg{MinLatency: 5 * time.Millisecond, MaxLatency: 25 * time.Millisecond, DropRate: 0.2, DupRate: 0.3})
+		}, s7NemesisCfg{MinLatency: 5 * time.Millisecond, MaxLatency: 25 * time.Millisecond, DropRate: 0.2, DupRate: 1, DuplicateCopies: 3})
 		if err != nil {
 			return CustomRunResult{Passed: false, Message: err.Error()}
 		}
@@ -247,6 +247,7 @@ func s67MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 
 		nodes := []string{"n0", "n1", "n2", "n3", "n4"}
 		cl.MarkWorkloadStart()
+		cl.SetPartitions([][]string{nodes[:2], nodes[2:]})
 
 		var errs atomic.Int64
 		var wg sync.WaitGroup
@@ -268,11 +269,11 @@ func s67MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 					case 1:
 						body = map[string]any{"type": "crdt_op", "crdt": "orset", "op": "add", "elem": fmt.Sprintf("e-%d", (wid*perW+i)%40)}
 					case 2:
-						body = map[string]any{"type": "crdt_op", "crdt": "lwwmap", "op": "put", "key": fmt.Sprintf("k%d", i%10), "val": wid*10000 + i, "wall_ms": int64(1000 + i)}
+						body = map[string]any{"type": "crdt_op", "crdt": "lwwmap", "op": "put", "key": fmt.Sprintf("k%d-%d", wid, i), "val": wid*10000 + i, "wall_ms": int64(1000 + i)}
 					case 3:
-						body = map[string]any{"type": "crdt_op", "crdt": "rga", "op": "insert", "index": int64(0), "text": "x"}
+						body = map[string]any{"type": "crdt_op", "crdt": "rga", "op": "insert", "index": int64(0), "text": string(rune('a' + wid))}
 					}
-					if _, err := cl.SendClientRPC(fmt.Sprintf("c%d", wid), node, body, 4*time.Second); err != nil {
+					if rep, err := cl.SendClientRPC(fmt.Sprintf("c%d", wid), node, body, 4*time.Second); err != nil || rep.Body["type"] != "crdt_op_ok" {
 						errs.Add(1)
 					}
 				}
@@ -281,7 +282,8 @@ func s67MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		wg.Wait()
 
 		// Relax drops so final anti-entropy crdt_sync finishes deterministically
-		cl.SetNemesis(s7NemesisCfg{DupRate: 0.2})
+		cl.SetPartitions(nil)
+		cl.SetNemesis(s7NemesisCfg{DupRate: 1, DuplicateCopies: 3})
 		res, convErr := s67WaitSyncConverged(cl, nodes, 12*time.Second)
 		cl.MarkWorkloadEnd()
 		_ = cl.Close()
@@ -293,9 +295,64 @@ func s67MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 			expectedPN += int64(workers)
 		}
 		gotPN, _ := s7ToInt64(res["pn"])
-		if errs.Load() > 0 || convErr != nil || gotPN != expectedPN {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("errs=%d conv=%v gotPN=%d wantPN=%d", errs.Load(), convErr, gotPN, expectedPN)}
+		stateErr := s67CheckStressState(res, workers, perW)
+		if errs.Load() > 0 || convErr != nil || gotPN != expectedPN || stateErr != nil || st.PartitionMessagesDropped == 0 || st.MessagesDuped == 0 {
+			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("errs=%d conv=%v gotPN=%d wantPN=%d state=%v partitionDrop=%d dup=%d", errs.Load(), convErr, gotPN, expectedPN, stateErr, st.PartitionMessagesDropped, st.MessagesDuped)}
 		}
 		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("5-node %d ops under drop/dup/reorder converged (PN=%d)", totalOps, gotPN)}
 	}
+}
+
+// Validate independently known contents, not merely equality between replicas.
+func s67CheckStressState(res map[string]any, workers, perW int) error {
+	wantSet := map[string]bool{}
+	wantMap := map[string]int64{}
+	wantLetters := map[rune]int{}
+	for w := 0; w < workers; w++ {
+		for i := 0; i < perW; i++ {
+			switch i % 4 {
+			case 1:
+				wantSet[fmt.Sprintf("e-%d", (w*perW+i)%40)] = true
+			case 2:
+				wantMap[fmt.Sprintf("k%d-%d", w, i)] = int64(w*10000 + i)
+			case 3:
+				wantLetters[rune('a'+w)]++
+			}
+		}
+	}
+	set, ok := res["orset"].([]any)
+	if !ok || len(set) != len(wantSet) {
+		return fmt.Errorf("OR-set size=%d want=%d", len(set), len(wantSet))
+	}
+	seen := map[string]bool{}
+	for _, v := range set {
+		str, ok := v.(string)
+		if !ok || !wantSet[str] || seen[str] {
+			return fmt.Errorf("unexpected/duplicate set member %v", v)
+		}
+		seen[str] = true
+	}
+	vals, ok := res["lwwmap"].(map[string]any)
+	if !ok || len(vals) != len(wantMap) {
+		return fmt.Errorf("LWW map size=%d want=%d", len(vals), len(wantMap))
+	}
+	for k, want := range wantMap {
+		v, ok := s7ToInt64(vals[k])
+		if !ok || v != want {
+			return fmt.Errorf("LWW key %s=%v want=%d", k, vals[k], want)
+		}
+	}
+	txt, ok := res["rga"].(string)
+	if !ok {
+		return fmt.Errorf("RGA text missing")
+	}
+	for _, r := range txt {
+		wantLetters[r]--
+	}
+	for r, n := range wantLetters {
+		if n != 0 {
+			return fmt.Errorf("RGA letter %q missing/surplus=%d", r, n)
+		}
+	}
+	return nil
 }

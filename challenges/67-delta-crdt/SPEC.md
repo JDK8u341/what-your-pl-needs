@@ -101,7 +101,7 @@ delta-crdt [serve]
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_5replica_2k_chaos_convergence` | 5-node Maelstrom cluster under partitions, message reordering, and **3x duplicate delivery**, executing `N = 200` vs `10N = 2,000` mixed PN/OR-Set/LWW-Map/RGA edits | 100% identical converged state & byte-identical RGA text across all 5 replicas, `PeakRSS <= M_base + 32 MiB`/node, `ScalingRatio <= 25.0`, timeout `45s` | `DP-10`, `DP-13` |
+| `stress_5node_chaos_delta_convergence` | 5-node Maelstrom cluster under partitions, message reordering, and **3x duplicate delivery**, executing `N = 200` vs `10N = 2,000` mixed PN/OR-Set/LWW-Map/RGA edits | 100% identical converged state & byte-identical RGA text across all 5 replicas, `PeakRSS <= M_base + 32 MiB`/node, `ScalingRatio <= 25.0`, timeout `45s` | `DP-10`, `DP-13` |
 
 ---
 

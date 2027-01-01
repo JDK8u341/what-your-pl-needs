@@ -283,8 +283,8 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 		}
 	}
 
-	// Perform 300 writes so snapshot compacts multiple times (threshold=50)
-	for i := 0; i < 300; i++ {
+	// Perform the documented 600 writes so snapshot compacts multiple times (threshold=50)
+	for i := 0; i < 600; i++ {
 		if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 			break
 		}
@@ -300,10 +300,10 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 	}
 
 	// Check leader compacted snapshot & bounded WAL
-	ls, _ := cl.SendClientRPC("c1", leader, map[string]any{"type": "raft_status"}, 2*time.Second)
+	ls, statusErr := cl.SendClientRPC("c1", leader, map[string]any{"type": "raft_status"}, 2*time.Second)
 	snapIdx, _ := s7ToInt64(ls.Body["last_included_index"])
-	walBytes, _ := s7ToInt64(ls.Body["wal_bytes"])
-	if snapIdx < 100 || walBytes > 64*1024 {
+	walBytes, walOK := s7ToInt64(ls.Body["wal_bytes"])
+	if statusErr != nil || !walOK || walBytes < 0 || snapIdx < 200 || walBytes > 64*1024 {
 		st := cl.Stats()
 		return CustomRunResult{Passed: false, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("compaction failed snapIdx=%d walBytes=%d", snapIdx, walBytes)}
 	}
@@ -322,7 +322,7 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 		if err == nil {
 			li, _ := s7ToInt64(stMsg.Body["last_included_index"])
 			la, _ := s7ToInt64(stMsg.Body["last_applied"])
-			if li > 0 && la >= 299 {
+			if li > 0 && la >= 599 {
 				lagSnap = li
 				break
 			}
@@ -334,7 +334,7 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 	if lagSnap == 0 {
 		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("%s did not receive InstallSnapshot within 8s", lagger)}
 	}
-	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("300 writes compacted (snapIdx=%d wal=%dB) & InstallSnapshot caught up %s (snapIdx=%d)", snapIdx, walBytes, lagger, lagSnap)}
+	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("600 writes compacted (snapIdx=%d wal=%dB) & InstallSnapshot caught up %s (snapIdx=%d)", snapIdx, walBytes, lagger, lagSnap)}
 }
 
 func s68RunAdversarial(ctx CustomRunContext) CustomRunResult {

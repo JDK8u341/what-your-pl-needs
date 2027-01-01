@@ -10,7 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -96,9 +97,9 @@ func s61PoliteCrawler() ChallengeSuite {
 }
 
 type s61GraphJSON struct {
-	Seed               string `json:"seed"`
-	Nodes              []string `json:"nodes"`
-	Edges              []struct {
+	Seed  string   `json:"seed"`
+	Nodes []string `json:"nodes"`
+	Edges []struct {
 		From string `json:"from"`
 		To   string `json:"to"`
 	} `json:"edges"`
@@ -218,78 +219,7 @@ func s61RunCyclicRedirectsAndDedup(ctx CustomRunContext) CustomRunResult {
 }
 
 func s61RunPolitenessAndBoundedQueue(ctx CustomRunContext) CustomRunResult {
-	start := time.Now()
-	var inFlight atomic.Int64
-	var peakInFlight atomic.Int64
-	var mu sync.Mutex
-	var reqTimes []time.Time
-	var forbiddenHits atomic.Int64
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, "User-agent: *\nDisallow: /forbid/\nCrawl-delay: 0.08\n")
-	})
-	mux.HandleFunc("/forbid/", func(w http.ResponseWriter, r *http.Request) {
-		forbiddenHits.Add(1)
-		w.WriteHeader(200)
-	})
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		cur := inFlight.Add(1)
-		for {
-			prev := peakInFlight.Load()
-			if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		mu.Lock()
-		reqTimes = append(reqTimes, time.Now())
-		mu.Unlock()
-		time.Sleep(10 * time.Millisecond)
-		inFlight.Add(-1)
-
-		if r.URL.Path == "/" {
-			var b strings.Builder
-			for i := 1; i <= 24; i++ {
-				fmt.Fprintf(&b, `<a href="/p%d">p%d</a>`, i, i)
-			}
-			b.WriteString(`<a href="/forbid/x">X</a>`)
-			_, _ = io.WriteString(w, b.String())
-			return
-		}
-		_, _ = io.WriteString(w, `<a href="/">root</a>`)
-	})
-
-	addr, stop, err := s61StartMockHTTP(ctx, mux)
-	if err != nil {
-		return CustomRunResult{Passed: false, Message: err.Error()}
-	}
-	defer stop()
-
-	seed := fmt.Sprintf("http://%s/", addr)
-	out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "3", "--max-queue", "4"), ctx.WorkDir, ctx.Env, nil, s7CtxRemaining(ctx, 12*time.Second))
-	if out.ExitCode != 0 {
-		return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("exit=%d stderr=%s", out.ExitCode, string(out.Stderr))}
-	}
-	var g s61GraphJSON
-	if err := json.Unmarshal(out.Stdout, &g); err != nil {
-		return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
-	}
-	if peakInFlight.Load() > 3 || forbiddenHits.Load() != 0 || g.FetchedCount != 25 {
-		return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("peak=%d forbid=%d fetched=%d", peakInFlight.Load(), forbiddenHits.Load(), g.FetchedCount)}
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	minGap := time.Hour
-	for i := 1; i < len(reqTimes); i++ {
-		gap := reqTimes[i].Sub(reqTimes[i-1])
-		if gap < minGap {
-			minGap = gap
-		}
-	}
-	if minGap < 70*time.Millisecond {
-		return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("min host gap %v < 70ms (0.9*80ms)", minGap)}
-	}
-	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("25 pages crawled with peak=%d, minGap=%v, 0 deadlock", peakInFlight.Load(), minGap)}
+	return s61RunGraphPressure(ctx, 60, 3, 4, 22, 100*time.Millisecond, true)
 }
 
 func s61RunCheckpointResumeAndServe(ctx CustomRunContext) CustomRunResult {
@@ -448,46 +378,120 @@ func s61RunAdversarial(ctx CustomRunContext) CustomRunResult {
 
 func s61RunStressScaled(pages int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		start := time.Now()
+		return s61RunGraphPressure(ctx, pages, 8, 16, 2, 20*time.Millisecond, false)
+	}
+}
+func s61RunGraphPressure(ctx CustomRunContext, pages, maxConc, maxQueue, links int, delay time.Duration, allDelayed bool) CustomRunResult {
+	start := time.Now()
+	var active, peak, forbidden atomic.Int64
+	var host [3]string
+	var stops []func()
+	defer func() {
+		for _, stop := range stops {
+			stop()
+		}
+	}()
+	var mu sync.Mutex
+	var starts [3][]time.Time
+	urlFor := func(i int) string { return fmt.Sprintf("http://%s/p/%d", host[i%3], i) }
+	targets := func(i int) []int {
+		if links == 2 {
+			return []int{(i + 1) % pages, (i + 7) % pages}
+		}
+		out := make([]int, links)
+		for j := range out {
+			out[j] = (i + j + 1) % pages
+		}
+		return out
+	}
+	for h := 0; h < 3; h++ {
+		hi := h
 		mux := http.NewServeMux()
 		mux.HandleFunc("/robots.txt", func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, "User-agent: *\nDisallow: /skip/\n")
-		})
-		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/" {
-				_, _ = io.WriteString(w, `<a href="/p/0">0</a>`)
-				return
+			d := delay
+			if !allDelayed && hi == 0 {
+				d = 0
 			}
+			_, _ = fmt.Fprintf(w, "User-agent: *\nDisallow: /skip/\nCrawl-delay: %.3f\n", d.Seconds())
+		})
+		mux.HandleFunc("/skip/", func(w http.ResponseWriter, r *http.Request) { forbidden.Add(1); w.WriteHeader(200) })
+		mux.HandleFunc("/p/", func(w http.ResponseWriter, r *http.Request) {
+			cur := active.Add(1)
+			defer active.Add(-1)
+			for {
+				old := peak.Load()
+				if old >= cur || peak.CompareAndSwap(old, cur) {
+					break
+				}
+			}
+			mu.Lock()
+			starts[hi] = append(starts[hi], time.Now())
+			mu.Unlock()
 			var id int
-			if _, err := fmt.Sscanf(r.URL.Path, "/p/%d", &id); err == nil && id >= 0 && id < pages {
-				n1 := (id + 1) % pages
-				n2 := (id + 7) % pages
-				_, _ = fmt.Fprintf(w, `<a href="/p/%d">1</a><a href="/p/%d">2</a><a href="/skip/%d">s</a>`, n1, n2, id)
+			if _, err := fmt.Sscanf(r.URL.Path, "/p/%d", &id); err != nil || id < 0 || id >= pages || id%3 != hi {
+				w.WriteHeader(404)
 				return
 			}
-			w.WriteHeader(404)
+			time.Sleep(time.Millisecond)
+			for _, t := range targets(id) {
+				_, _ = fmt.Fprintf(w, `<a href="%s">link</a>`, urlFor(t))
+			}
+			_, _ = fmt.Fprintf(w, `<a href="/skip/%d">forbid</a>`, id)
 		})
-
 		addr, stop, err := s61StartMockHTTP(ctx, mux)
 		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
-		defer stop()
-
-		seed := fmt.Sprintf("http://%s/", addr)
-		out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "8", "--max-queue", "16"), ctx.WorkDir, ctx.Env, nil, s7CtxRemaining(ctx, 40*time.Second))
-		if out.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("exit=%d stderr=%s", out.ExitCode, string(out.Stderr))}
-		}
-		var g s61GraphJSON
-		if err := json.Unmarshal(out.Stdout, &g); err != nil {
-			return CustomRunResult{Passed: false, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
-		}
-		if g.FetchedCount != pages+1 {
-			return CustomRunResult{Passed: false, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("fetched=%d, want %d", g.FetchedCount, pages+1)}
-		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d-page cyclic crawl verified", pages)}
+		host[h] = addr
+		stops = append(stops, stop)
 	}
+	seed := urlFor(0)
+	out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", fmt.Sprint(maxConc), "--max-queue", fmt.Sprint(maxQueue)), ctx.WorkDir, ctx.Env, nil, s7CtxRemaining(ctx, 45*time.Second))
+	res := CustomRunResult{Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
+	if out.ExitCode != 0 {
+		res.Message = fmt.Sprintf("exit=%d stderr=%s", out.ExitCode, out.Stderr)
+		return res
+	}
+	var g s61GraphJSON
+	if err := json.Unmarshal(out.Stdout, &g); err != nil {
+		res.Message = err.Error()
+		return res
+	}
+	wantNodes := make([]string, 0, pages)
+	wantEdges := make([]string, 0, pages*links)
+	for i := 0; i < pages; i++ {
+		u := urlFor(i)
+		wantNodes = append(wantNodes, u)
+		for _, t := range targets(i) {
+			wantEdges = append(wantEdges, u+"\x00"+urlFor(t))
+		}
+	}
+	sort.Strings(wantNodes)
+	sort.Strings(wantEdges)
+	gotEdges := make([]string, 0, len(g.Edges))
+	for _, e := range g.Edges {
+		gotEdges = append(gotEdges, e.From+"\x00"+e.To)
+	}
+	if g.Seed != seed || g.FetchedCount != pages || g.SkippedRobotsCount != pages || !slices.Equal(g.Nodes, wantNodes) || !slices.Equal(gotEdges, wantEdges) || peak.Load() > int64(maxConc) || forbidden.Load() != 0 {
+		res.Message = fmt.Sprintf("graph mismatch: nodes=%d/%d edges=%d/%d fetched=%d skipped=%d peak=%d forbidden=%d", len(g.Nodes), pages, len(g.Edges), len(wantEdges), g.FetchedCount, g.SkippedRobotsCount, peak.Load(), forbidden.Load())
+		return res
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for h, ts := range starts {
+		if !allDelayed && h == 0 {
+			continue
+		}
+		for i := 1; i < len(ts); i++ {
+			if ts[i].Sub(ts[i-1]) < delay*9/10 {
+				res.Message = fmt.Sprintf("host %d gap=%v below 90%% of %v", h, ts[i].Sub(ts[i-1]), delay)
+				return res
+			}
+		}
+	}
+	res.Passed = true
+	res.Message = fmt.Sprintf("%d pages across 3 hosts: exact sorted graph, concurrency=%d, no forbidden requests, per-host spacing", pages, peak.Load())
+	return res
 }
 
 func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
@@ -547,6 +551,8 @@ func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
 	select {
 	case <-reachedGate:
 	case <-time.After(6 * time.Second):
+		out := s7StopGracefully(proc, 4*time.Second)
+		return CustomRunResult{PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "crawl never reached interrupt checkpoint"}
 	}
 	out1 := s7StopGracefully(proc, 4*time.Second)
 	peak := out1.PeakRSSBytes

@@ -361,6 +361,8 @@ type s7NemesisCfg struct {
 	MaxLatency time.Duration
 	DropRate   float64
 	DupRate    float64
+	// DuplicateCopies is the total deliveries when duplication triggers; default two.
+	DuplicateCopies int
 }
 
 type s7SimNode struct {
@@ -590,6 +592,10 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		return
 	}
 	dup := c.nemesis.DupRate > 0 && c.rng.float64() < c.nemesis.DupRate
+	copies := c.nemesis.DuplicateCopies
+	if copies < 2 {
+		copies = 2
+	}
 	var lat time.Duration
 	if c.nemesis.MaxLatency > 0 {
 		lat = c.rng.durationBetween(c.nemesis.MinLatency, c.nemesis.MaxLatency)
@@ -606,9 +612,11 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		c.writeToNode(destNode, raw)
 		c.msgsDelivered.Add(1)
 		if dup {
-			c.msgsDuped.Add(1)
-			c.writeToNode(destNode, raw)
-			c.msgsDelivered.Add(1)
+			for i := 1; i < copies; i++ {
+				c.msgsDuped.Add(1)
+				c.writeToNode(destNode, raw)
+				c.msgsDelivered.Add(1)
+			}
 		}
 	}
 	if lat > 0 {

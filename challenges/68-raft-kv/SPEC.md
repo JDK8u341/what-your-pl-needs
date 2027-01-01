@@ -118,7 +118,7 @@ FUNCTION on_append_entries(s, req):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_maelstrom_lin_kv_linearizability` | 5-node cluster (`--snapshot-threshold 100`) under partitions, node `SIGKILL` + restart, and concurrent `read`/`write`/`cas` (`N = 80` vs `10N = 800` ops) | **100% Linearizable** (verified by Wing & Gong / DFS history checker), bounded WAL disk bytes, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
+| `stress_5node_partition_linearizability` | 5-node cluster (`--snapshot-threshold 100`) under partitions, node `SIGKILL` + restart, and concurrent `read`/`write`/`cas` (`N = 80` vs `10N = 800` ops) | **100% Linearizable** (verified by Wing & Gong / DFS history checker), leader reports valid `wal_bytes <= 128 KiB` (twice the threshold-50 conformance cap), `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
 
 ---
 

@@ -74,11 +74,19 @@ func s66ReadSet(cl *s7Cluster, node string) (map[int64]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := rep.Body["messages"].([]any)
+	if rep.Body["type"] != "read_ok" {
+		return nil, fmt.Errorf("unexpected read reply %v", rep.Body)
+	}
+	raw, valid := rep.Body["messages"].([]any)
+	if !valid {
+		return nil, fmt.Errorf("missing messages array")
+	}
 	out := make(map[int64]bool, len(raw))
 	for _, x := range raw {
-		if v, ok := s7ToInt64(x); ok {
+		if v, ok := s7ToInt64(x); ok && !out[v] {
 			out[v] = true
+		} else {
+			return nil, fmt.Errorf("invalid or duplicate broadcast message %v", x)
 		}
 	}
 	return out, nil
@@ -93,7 +101,7 @@ func s66WaitConverged(cl *s7Cluster, nodes []string, expected map[int64]bool, ti
 		}
 		for _, n := range nodes {
 			got, err := s66ReadSet(cl, n)
-			if err != nil || len(got) < len(expected) {
+			if err != nil || len(got) != len(expected) {
 				allOK = false
 				break
 			}
@@ -287,7 +295,13 @@ func s66RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	}
 	// Verify exact length == 1 (deduplicated)
 	rep, _ := cl.SendClientRPC("c1", "n2", map[string]any{"type": "read"}, 2*time.Second)
-	raw, _ := rep.Body["messages"].([]any)
+	if rep.Body["type"] != "read_ok" {
+		return CustomRunResult{Message: fmt.Sprintf("unexpected read reply %v", rep.Body)}
+	}
+	raw, valid := rep.Body["messages"].([]any)
+	if !valid {
+		return CustomRunResult{Message: "missing messages array"}
+	}
 	_ = cl.Close()
 	st := cl.Stats()
 	if len(raw) != 1 {
@@ -296,75 +310,119 @@ func s66RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "duplicate resilience verified"}
 }
 
+// s66ConvergenceTimes independently observes each node after network healing.
+// Client read RPCs are not subject to the inter-node link latency.
+func s66ConvergenceTimes(cl *s7Cluster, nodes []string, expected map[int64]bool, limit time.Duration) (time.Duration, error) {
+	start := time.Now()
+	deadline := start.Add(limit)
+	var wg sync.WaitGroup
+	times := make([]time.Duration, len(nodes))
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n string) {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				got, e := s66ReadSet(cl, n)
+				if e == nil && len(got) == len(expected) {
+					ok := true
+					for v := range expected {
+						if !got[v] {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						times[i] = time.Since(start)
+						return
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			times[i] = limit + 1
+		}(i, n)
+	}
+	wg.Wait()
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	med := times[len(times)/2]
+	if times[len(times)-1] > limit {
+		return med, fmt.Errorf("incomplete convergence within %v", limit)
+	}
+	return med, nil
+}
+
 func s66MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		cl, err := s7NewCluster(ctx, 25, 2027, func(nodeID, _ string) []string {
 			return []string{"--node-id", nodeID, "--gossip-interval-ms", "80", "--probe-interval-ms", "300", "--suspect-timeout-ms", "2000"}
 		}, s7NemesisCfg{})
 		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
 		defer cl.Close()
-		if err := cl.Start(); err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+		if err = cl.Start(); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
-
-		allNodes := make([]string, 25)
-		for i := 0; i < 25; i++ {
-			allNodes[i] = fmt.Sprintf("n%d", i)
+		all := make([]string, 25)
+		for i := range all {
+			all[i] = fmt.Sprintf("n%d", i)
 		}
-
+		cfg := s7NemesisCfg{MinLatency: 100 * time.Millisecond, MaxLatency: 100 * time.Millisecond}
+		cl.SetNemesis(cfg)
 		cl.MarkWorkloadStart()
-		cl.SetNemesis(s7NemesisCfg{MinLatency: 10 * time.Millisecond, MaxLatency: 40 * time.Millisecond, DropRate: 0.05})
-		// Brief partition of 12 vs 13 during first half of broadcasts
-		cl.SetPartitions([][]string{allNodes[:12], allNodes[12:]})
-
+		before := cl.Stats()
 		exp := make(map[int64]bool, totalOps)
 		var errs atomic.Int64
-		var wg sync.WaitGroup
-		workers := 5
-		perW := totalOps / workers
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(wid int) {
-				defer wg.Done()
-				for i := 0; i < perW; i++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-						return
-					}
-					val := int64(wid*1000 + i)
-					dest := allNodes[(wid*perW+i)%len(allNodes)]
-					_, err := cl.SendClientRPC(fmt.Sprintf("c%d", wid), dest, map[string]any{"type": "broadcast", "message": val}, 4*time.Second)
-					if err != nil {
-						errs.Add(1)
+		for epoch := 0; epoch < 2; epoch++ {
+			// Alternate the direction of a 12|13 asymmetric partition.
+			for _, left := range all[:12] {
+				for _, right := range all[12:] {
+					if epoch == 0 {
+						cl.SetAsymmetricDrop(left, right, 1)
+						cl.SetAsymmetricDrop(right, left, 0)
+					} else {
+						cl.SetAsymmetricDrop(left, right, 0)
+						cl.SetAsymmetricDrop(right, left, 1)
 					}
 				}
-			}(w)
+			}
+			from, to := epoch*totalOps/2, (epoch+1)*totalOps/2
+			var wg sync.WaitGroup
+			for w := 0; w < 5; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := from + w; i < to; i += 5 {
+						rep, e := cl.SendClientRPC(fmt.Sprintf("c%d", w), all[i%25], map[string]any{"type": "broadcast", "message": int64(i)}, 4*time.Second)
+						if e != nil || rep.Body["type"] != "broadcast_ok" {
+							errs.Add(1)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			for i := from; i < to; i++ {
+				exp[int64(i)] = true
+			}
+			// Keep each fault live for one link latency, even on fast SUTs.
+			time.Sleep(100 * time.Millisecond)
 		}
-		for w := 0; w < workers; w++ {
-			for i := 0; i < perW; i++ {
-				exp[int64(w*1000+i)] = true
+		for _, left := range all[:12] {
+			for _, right := range all[12:] {
+				cl.SetAsymmetricDrop(left, right, 0)
+				cl.SetAsymmetricDrop(right, left, 0)
 			}
 		}
-		wg.Wait()
-
-		// Heal partition & relax drop so messages propagate cleanly
-		cl.SetNemesis(s7NemesisCfg{MinLatency: 5 * time.Millisecond, MaxLatency: 15 * time.Millisecond})
-		cl.SetPartitions([][]string{allNodes})
-		convErr := s66WaitConverged(cl, allNodes, exp, 15*time.Second)
+		median, convErr := s66ConvergenceTimes(cl, all, exp, 15*time.Second)
 		cl.MarkWorkloadEnd()
+		atEnd := cl.Stats()
 		_ = cl.Close()
 		st := cl.Stats()
-
-		// Measure inter-node message efficiency (ignore fixed O(N) heartbeat overhead? Check ratio <= 30 or <= 50? Spec: InterNodeMessagesSent / ops < 30 for large N)
-		_ = sort.StringsAreSorted(allNodes)
-		amp := float64(st.InterNodeMessagesSent) / float64(totalOps)
-		if errs.Load() > 0 || convErr != nil {
-			return CustomRunResult{Passed: false, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("errs=%d conv=%v amp=%.2f", errs.Load(), convErr, amp)}
-		}
-		if totalOps >= 200 && amp >= 30.0 {
-			return CustomRunResult{Passed: false, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("message amplification %.2f >= 30 (interNode=%d ops=%d)", amp, st.InterNodeMessagesSent, totalOps)}
-		}
-		return CustomRunResult{Passed: true, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("25-node %d ops converged (amp=%.2f msgs/op)", totalOps, amp)}
+		sent := atEnd.InterNodeMessagesSent - before.InterNodeMessagesSent
+		drops := atEnd.MessagesDropped - before.MessagesDropped
+		amp := float64(sent) / float64(totalOps)
+		res := CustomRunResult{Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("%d broadcasts: amp=%.2f median post-heal convergence=%v drops=%d errors=%d conv=%v", totalOps, amp, median, drops, errs.Load(), convErr)}
+		res.Passed = errs.Load() == 0 && convErr == nil && drops > 0 && median < 600*time.Millisecond && amp < 30
+		return res
 	}
 }

@@ -584,6 +584,7 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 	edges := mapx.NewStringMap[bool]()
 	robotsMap := mapx.NewStringMap[*RobotsPolicy]()
 	hostNextAt := mapx.NewStringMap[time.Time]()
+	hostBusy := mapx.NewStringMap[bool]()
 	var robotsMu sync.Mutex
 
 	var frontier []string
@@ -702,13 +703,18 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 	stopping := false
 	interrupted := false
 
-	popReady := func(now time.Time) (url string, found bool, earliestWait time.Duration) {
+	popReady := func(now time.Time, take bool) (url string, found bool, earliestWait time.Duration) {
 		for idx, cand := range frontier {
 			hk, _, ok := hostKeyOf(cand)
 			if !ok {
-				frontier = append(frontier[:idx], frontier[idx+1:]...)
-				refillFrontier()
+				if take {
+					frontier = append(frontier[:idx], frontier[idx+1:]...)
+					refillFrontier()
+				}
 				return cand, true, 0
+			}
+			if hostBusy.Has(hk) {
+				continue
 			}
 			if nextAt, has := hostNextAt.Get(hk); has && now.Before(nextAt) {
 				d := nextAt.Sub(now)
@@ -717,8 +723,10 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 				}
 				continue
 			}
-			frontier = append(frontier[:idx], frontier[idx+1:]...)
-			refillFrontier()
+			if take {
+				frontier = append(frontier[:idx], frontier[idx+1:]...)
+				refillFrontier()
+			}
 			return cand, true, 0
 		}
 		return "", false, earliestWait
@@ -741,7 +749,7 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 				break
 			}
 			now := time.Now()
-			cand, found, _ := popReady(now)
+			cand, found, _ := popReady(now, true)
 			if !found {
 				break
 			}
@@ -775,7 +783,9 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 				delay = defDelay
 			}
 			if delay > 0 {
-				hostNextAt.Put(hk, time.Now().Add(delay))
+				// Reserve the host until the actual fetch finishes. Starting a timer at dispatch
+				// can be too early when the worker has not yet started its HTTP request.
+				hostBusy.Put(hk, true)
 			}
 
 			inFlight++
@@ -810,7 +820,10 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 		var waitTimer *time.Timer
 		var timerC <-chan time.Time
 		if !stopping && inFlight < cfg.MaxConcurrency && len(frontier) > 0 && (cfg.MaxPages == 0 || fetched.Len()+inFlight < cfg.MaxPages) {
-			_, _, waitDur := popReady(time.Now())
+			_, ready, waitDur := popReady(time.Now(), false)
+			if ready {
+				continue
+			}
 			if waitDur > 0 {
 				waitTimer = time.NewTimer(waitDur)
 				timerC = waitTimer.C
@@ -828,6 +841,15 @@ func Crawl(ctx context.Context, cfg Config) (*CrawlResult, error) {
 				waitTimer.Stop()
 			}
 			inFlight--
+			if hk, _, ok := hostKeyOf(res.reqURL); ok && hostBusy.Has(hk) {
+				hostBusy.Delete(hk)
+				pol := getOrFetchRobots(hk)
+				delay := pol.CrawlDelay()
+				if d := time.Duration(cfg.DefaultDelayMs) * time.Millisecond; d > delay {
+					delay = d
+				}
+				hostNextAt.Put(hk, time.Now().Add(delay))
+			}
 			fetched.Put(res.reqURL, true)
 			if res.status == 451 && res.err != nil && res.err.Error() == "robots_redirect_skip" {
 				skippedRobots++

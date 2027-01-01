@@ -120,7 +120,7 @@ FUNCTION recover_tail_segment(seg_path):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_50k_multi_segment_fanout` | 4 partitions, `N = 5,000` vs `10N = 50,000` sequential messages (`--segment-bytes 262144`, `>= 5` rolls/partition) with concurrent fast, slow, and offset-0 replay consumers | 100% ordered delivery (0 loss, 0 dup), **`PeakRSS <= M_base + 32 MiB`**, `ScalingRatio <= 25.0`, timeout `60s` | `DP-06`, `DP-09`, `DP-11`, `DP-12` |
+| `stress_partition_throughput_and_recovery` | 4 partitions, `N = 5,000` vs `10N = 50,000` sequential messages (`--segment-bytes 262144`, `>= 5` rolls/partition) with concurrent fast, slow, and offset-0 replay consumers | 100% ordered delivery (0 loss, 0 dup), **`PeakRSS <= M_base + 32 MiB`**, `ScalingRatio <= 25.0`, timeout `60s` | `DP-06`, `DP-09`, `DP-11`, `DP-12` |
 
 ---
 

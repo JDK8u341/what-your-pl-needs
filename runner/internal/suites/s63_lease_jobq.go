@@ -63,18 +63,18 @@ func s63LeaseJobq() ChallengeSuite {
 				{
 					Name:               "stress_priority_lease_and_recovery",
 					Category:           "stress",
-					Description:        "N=200 vs 10N=2000 jobs across concurrent workers with lease expiry and restart recovery",
+					Description:        "N=100 vs 10N=1000 priority/delayed/idempotent jobs across 4 workers with crash recovery and DLQ",
 					Timeout:            45 * time.Second,
 					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s63MakeStressRun(200),
+							SmallCustomRun:  s63MakeStressRun(100),
 							MinBaseDuration: 30 * time.Millisecond,
 						},
 					},
-					CustomRun: s63MakeStressRun(2000),
+					CustomRun: s63MakeStressRun(1000),
 				},
 			}
 		},
@@ -411,47 +411,116 @@ func s63RunAdversarial(ctx CustomRunContext) CustomRunResult {
 func s63MakeStressRun(totalJobs int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
-		dataDir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s63_stress_%d", totalJobs))
-		_ = os.RemoveAll(dataDir)
-		defer os.RemoveAll(dataDir)
-
-		proc, base, err := s63StartServer(ctx, dataDir, true)
+		dir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s63_stress_%d", totalJobs))
+		_ = os.RemoveAll(dir)
+		defer os.RemoveAll(dir)
+		proc, base, err := s63StartServer(ctx, dir, true)
 		if err != nil {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
-
+		var peak uint64
+		inv := 1
+		finish := func(msg string, passed bool) CustomRunResult {
+			if proc != nil {
+				out := s7StopGracefully(proc, 3*time.Second)
+				peak = s7MaxU64(peak, out.PeakRSSBytes)
+				proc = nil
+				if out.ExitCode != 0 || out.TimedOut {
+					passed = false
+					msg += fmt.Sprintf("; stop exit=%d timeout=%v", out.ExitCode, out.TimedOut)
+				}
+			}
+			return CustomRunResult{Passed: passed, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: inv, Message: msg}
+		}
+		defer func() {
+			if proc != nil {
+				_ = proc.Kill()
+				_ = proc.Wait(2 * time.Second)
+			}
+		}()
 		tr := &http.Transport{MaxIdleConnsPerHost: 32}
+		defer tr.CloseIdleConnections()
 		cl := &http.Client{Transport: tr, Timeout: 8 * time.Second}
-
-		// Enqueue totalJobs in parallel
-		var enqErr atomic.Int64
+		const workers = 4
+		var errs atomic.Int64
 		var wg sync.WaitGroup
-		workers := 8
-		perW := totalJobs / workers
+		ids := make([]string, totalJobs)
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func(wid int) {
 				defer wg.Done()
-				for i := 0; i < perW; i++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-						return
+				for i := wid; i < totalJobs; i += workers {
+					delay := 0
+					if i%3 == 0 {
+						delay = 100
 					}
-					c, _, err := s63HTTPJSON(cl, "POST", base+"/jobs", map[string]any{
-						"queue": "stress", "payload": fmt.Sprintf("%d-%d", wid, i), "priority": i % 5, "lease_ms": 2000,
-					})
-					if err != nil || c != 201 {
-						enqErr.Add(1)
+					j := map[string]any{"queue": "stress", "payload": fmt.Sprintf("job-%d", i), "priority": i % 5, "lease_ms": 2000, "delay_ms": delay, "idempotency_key": fmt.Sprintf("idem-%d", i), "max_retries": 1}
+					st, r, e := s63HTTPJSON(cl, "POST", base+"/jobs", j)
+					id, ok := r["job_id"].(string)
+					if e != nil || st != 201 || !ok || id == "" {
+						errs.Add(1)
+						continue
+					}
+					ids[i] = id
+					if i%10 == 0 {
+						st, r, e = s63HTTPJSON(cl, "POST", base+"/jobs", j)
+						if e != nil || st != 200 || r["job_id"] != id || r["deduplicated"] != true {
+							errs.Add(1)
+						}
 					}
 				}
 			}(w)
 		}
 		wg.Wait()
-		if enqErr.Load() > 0 {
-			out := s7StopGracefully(proc, 2*time.Second)
-			return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("enqueue errs=%d", enqErr.Load())}
+		want := map[string]int{}
+		for i, id := range ids {
+			if id == "" {
+				errs.Add(1)
+			}
+			if _, ok := want[id]; ok {
+				errs.Add(1)
+			}
+			want[id] = i
 		}
-
-		// Workers drain & ack concurrently; leave a few to test lease expiry
+		if errs.Load() != 0 {
+			return finish(fmt.Sprintf("enqueue/identity errors=%d", errs.Load()), false)
+		}
+		// Persist an active lease, then actually kill the server before ack.
+		st, old, e := s63HTTPJSON(cl, "POST", base+"/jobs/lease", map[string]any{"queue": "stress", "worker_id": "crash-worker", "lease_ms": 2000})
+		if e != nil || st != 200 || old["lease_token"] == nil || old["job_id"] == nil {
+			return finish(fmt.Sprintf("precrash lease=%v status=%d err=%v", old, st, e), false)
+		}
+		if e = proc.Kill(); e != nil {
+			return finish("kill: "+e.Error(), false)
+		}
+		out := proc.Wait(3 * time.Second)
+		peak = s7MaxU64(peak, out.PeakRSSBytes)
+		proc = nil
+		if out.StartErr != nil || out.TimedOut || out.ExitCode == 0 {
+			return finish("crash not confirmed", false)
+		}
+		proc, base, e = s63StartServer(ctx, dir, true)
+		inv++
+		if e != nil {
+			return finish("restart: "+e.Error(), false)
+		}
+		// max_retries=1 turns the expired crash lease into DLQ; delay becomes due.
+		st, _, e = s63HTTPJSON(cl, "POST", base+"/_clock/advance", map[string]any{"ms": 2100})
+		if e != nil || st != 200 {
+			return finish("clock advance failed", false)
+		}
+		st, _, e = s63HTTPJSON(cl, "POST", base+"/jobs/ack", map[string]any{"job_id": old["job_id"], "lease_token": old["lease_token"]})
+		if e != nil || st != 409 {
+			return finish("stale persisted lease token not rejected", false)
+		}
+		oldID, _ := old["job_id"].(string)
+		if _, ok := want[oldID]; !ok {
+			return finish("unknown crash lease job", false)
+		}
+		var mu sync.Mutex
+		// Every job must be uniquely accounted for as ACKed or DLQ, not just a reported count.
+		seen := map[string]bool{oldID: true}
+		expectedDLQ := map[string]bool{oldID: true}
 		var acked atomic.Int64
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
@@ -459,31 +528,67 @@ func s63MakeStressRun(totalJobs int) func(CustomRunContext) CustomRunResult {
 				defer wg.Done()
 				for {
 					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+						errs.Add(1)
 						return
 					}
-					c, l, err := s63HTTPJSON(cl, "POST", base+"/jobs/lease", map[string]any{
-						"queue": "stress", "worker_id": fmt.Sprintf("w%d", wid),
-					})
-					if err != nil || c == 204 {
+					st, l, e := s63HTTPJSON(cl, "POST", base+"/jobs/lease", map[string]any{"queue": "stress", "worker_id": fmt.Sprintf("worker-%d", wid)})
+					if e != nil || (st != 200 && st != 204) {
+						errs.Add(1)
 						return
 					}
-					if c == 200 {
-						ac, _, err := s63HTTPJSON(cl, "POST", base+"/jobs/ack", map[string]any{
-							"job_id": l["job_id"], "lease_token": l["lease_token"],
-						})
-						if err == nil && ac == 200 {
-							acked.Add(1)
-						}
+					if st == 204 {
+						return
+					}
+					id, ok := l["job_id"].(string)
+					idx, known := want[id]
+					mu.Lock()
+					dup := seen[id]
+					seen[id] = true
+					mu.Unlock()
+					if !ok || !known || dup || l["payload"] != fmt.Sprintf("job-%d", idx) || l["lease_token"] == nil {
+						errs.Add(1)
+						return
+					}
+					method := "/jobs/ack"
+					if idx%23 == 0 {
+						method = "/jobs/nack"
+						mu.Lock()
+						expectedDLQ[id] = true
+						mu.Unlock()
+					}
+					st, r, e := s63HTTPJSON(cl, "POST", base+method, map[string]any{"job_id": id, "lease_token": l["lease_token"], "error": "poison"})
+					if e != nil || st != 200 {
+						errs.Add(1)
+						return
+					}
+					if method == "/jobs/ack" {
+						acked.Add(1)
+					} else if r["state"] != "dlq" {
+						errs.Add(1)
 					}
 				}
 			}(w)
 		}
 		wg.Wait()
-		_, st, _ := s63HTTPJSON(cl, "GET", base+"/queues/stress/stats", nil)
-		out := s7StopGracefully(proc, 3*time.Second)
-		if int(acked.Load()) != workers*perW || int(st["acked"].(float64)) != workers*perW || out.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("acked=%d stats=%v exit=%d", acked.Load(), st, out.ExitCode)}
+		st, stats, e := s63HTTPJSON(cl, "GET", base+"/queues/stress/stats", nil)
+		ds, dlq, de := s63HTTPJSON(cl, "GET", base+"/queues/stress/dlq", nil)
+		gotDLQ := map[string]bool{}
+		jobs, _ := dlq["jobs"].([]any)
+		for _, j := range jobs {
+			m, _ := j.(map[string]any)
+			id, _ := m["job_id"].(string)
+			if !expectedDLQ[id] || gotDLQ[id] {
+				errs.Add(1)
+			}
+			gotDLQ[id] = true
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d lease-ack jobs verified", workers*perW)}
+		good := errs.Load() == 0 && e == nil && st == 200 && de == nil && ds == 200 && len(seen) == totalJobs && len(gotDLQ) == len(expectedDLQ) && acked.Load()+int64(len(gotDLQ)) == int64(totalJobs)
+		for k, want := range map[string]int64{"acked": acked.Load(), "dlq": int64(len(expectedDLQ)), "ready": 0, "delayed": 0, "leased": 0} {
+			v, ok := s7ToInt64(stats[k])
+			if !ok || v != want {
+				good = false
+			}
+		}
+		return finish(fmt.Sprintf("%d unique jobs accounted, acked=%d dlq=%d, confirmed crash+restart; errors=%d stats=%v", len(seen), acked.Load(), len(gotDLQ), errs.Load(), stats), good)
 	}
 }

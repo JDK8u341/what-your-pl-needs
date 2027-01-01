@@ -387,10 +387,17 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		trace.recoveryDrops = cl.Stats().PartitionMessagesDropped - beforeDrop
 		cl.SetPartitions(nil)
 		trace.finalHealed = true
-		if _, err = s68Checkpoint(cl, all, 4, false); err != nil {
+		if leader, err = s68Checkpoint(cl, all, 4, false); err != nil {
 			return fail(err)
 		}
 
+		// This is the same externally reported WAL metric as the compaction
+		// conformance test; allow twice its 50-entry cap at threshold 100.
+		status, statusErr := cl.SendClientRPC("wal-audit", leader, map[string]any{"type": "raft_status"}, 2*time.Second)
+		walBytes, walOK := s7ToInt64(status.Body["wal_bytes"])
+		if statusErr != nil || !walOK || walBytes < 0 || walBytes > 128*1024 {
+			return fail(fmt.Errorf("leader WAL bytes=%d valid=%v (limit 128 KiB): %v", walBytes, walOK, statusErr))
+		}
 		cl.MarkWorkloadEnd()
 		_ = cl.Close()
 		st := cl.Stats()
@@ -406,6 +413,6 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		if h.okOps.Load() < int64(totalOps/4) {
 			return fail(fmt.Errorf("too few successful ops: %d/%d", h.okOps.Load(), totalOps))
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("5-node %d ops (%d definite) Wing-Gong linearizable; %s", len(h.ops), h.okOps.Load(), trace.String())}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("5-node %d ops (%d definite) Wing-Gong linearizable; WAL=%dB; %s", len(h.ops), h.okOps.Load(), walBytes, trace.String())}
 	}
 }
