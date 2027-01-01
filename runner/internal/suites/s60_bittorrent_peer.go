@@ -62,7 +62,7 @@ func s60BittorrentPeer() ChallengeSuite {
 				Name:               "stress_swarm_2mb_multi_peer_faults",
 				Category:           "stress",
 				Description:        "Download 2.5 MB torrent across 3 seeders + 1 poisoned peer within bounded memory",
-				Timeout:            30 * time.Second,
+				Timeout:            45 * time.Second,
 				MaxWorkingRSSBytes: 48 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 48 * mib64,

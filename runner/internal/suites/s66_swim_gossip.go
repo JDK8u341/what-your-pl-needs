@@ -53,9 +53,9 @@ func s66SWIMGossip() ChallengeSuite {
 					Category:           "stress",
 					Description:        "25-node SWIM cluster N=20 vs 10N=200 under 100ms latency & partition nemesis with O(N log N) message amplification < 30/op",
 					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 128 * mib64,
+					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 128 * mib64,
+						MaxWorkingRSSBytes: 32 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s66MakeStressRun(20),

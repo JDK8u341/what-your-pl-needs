@@ -57,7 +57,7 @@ func s59MQTTBroker() ChallengeSuite {
 				Name:               "stress_mqtt_fanout_10k_msgs",
 				Category:           "stress",
 				Description:        "10 publishers x 10 subscribers fanout (10k deliveries) with 0 lost messages",
-				Timeout:            25 * time.Second,
+				Timeout:            35 * time.Second,
 				MaxWorkingRSSBytes: 48 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 48 * mib64,

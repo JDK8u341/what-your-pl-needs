@@ -46,12 +46,12 @@ func s77StreamWindow() ChallengeSuite {
 					Name:               "stress_100k_ooo_events_kill_resume",
 					Category:           "stress",
 					Description:        "10,000 vs 100,000 out-of-order events unbroken vs SIGKILL checkpoint --resume byte-identical match within 64 MiB RSS",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 32 * mib64,
 						Scaling: &ScalingSpec{
-							MaxRatio:        20.0,
+							MaxRatio:        25.0,
 							SmallCustomRun:  s77MakeStress(10000),
 							MinBaseDuration: 20 * time.Millisecond,
 						},

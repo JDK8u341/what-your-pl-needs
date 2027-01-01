@@ -58,10 +58,10 @@ func s70Sharded2PC() ChallengeSuite {
 					Name:               "stress_concurrent_transfers_conservation_invariant",
 					Category:           "stress",
 					Description:        "3 shards + coordinator N=50 vs 10N=500 concurrent cross-shard bank transfers preserving exact global sum invariant",
-					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s70MakeStressRun(50),

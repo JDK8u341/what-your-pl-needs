@@ -58,7 +58,7 @@ func s58NoiseTunnel() ChallengeSuite {
 				Name:               "stress_x25519_1000_iters_and_1mb_tunnel",
 				Category:           "stress",
 				Description:        "RFC 7748 1000-iteration X25519 benchmark and 1 MB encrypted Noise_XX echo stream",
-				Timeout:            20 * time.Second,
+				Timeout:            15 * time.Second,
 				MaxWorkingRSSBytes: 32 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 32 * mib64,

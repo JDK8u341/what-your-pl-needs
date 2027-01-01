@@ -66,10 +66,10 @@ func s69MiniDynamo() ChallengeSuite {
 					Name:               "stress_5node_concurrent_quorum_and_handoff",
 					Category:           "stress",
 					Description:        "5-node Dynamo N=200 vs 10N=2000 concurrent causal PUT/GET requests under replica churn",
-					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s69MakeStressRun(200),

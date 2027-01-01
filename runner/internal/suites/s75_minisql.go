@@ -45,10 +45,10 @@ func s75MiniSQL() ChallengeSuite {
 					Name:               "stress_20k_x_20k_hash_index_join",
 					Category:           "stress",
 					Description:        "2,000x2,000 vs 20,000x20,000 Hash/Index Join verifying O(N+M) scaling and EXPLAIN non-NestedLoop plan",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 64 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 64 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s75MakeStress(2000),

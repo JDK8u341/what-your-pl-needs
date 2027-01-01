@@ -60,7 +60,7 @@ func s53HTTP1Client() ChallengeSuite {
 				Name:               "stress_50mb_chunked_gzip_stream",
 				Category:           "stress",
 				Description:        "Stream and gunzip a 50 MB chunked response in bounded memory verifying SHA-256",
-				Timeout:            30 * time.Second,
+				Timeout:            45 * time.Second,
 				MaxWorkingRSSBytes: 24 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 24 * mib64,
@@ -76,7 +76,7 @@ func s53HTTP1Client() ChallengeSuite {
 				Name:               "stress_300_requests_low_fd",
 				Category:           "stress",
 				Description:        "300 requests across 5 distinct ports verifying pool eviction without FD exhaustion",
-				Timeout:            25 * time.Second,
+				Timeout:            30 * time.Second,
 				MaxWorkingRSSBytes: 24 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 24 * mib64,

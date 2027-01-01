@@ -60,7 +60,7 @@ func s56L7Proxy() ChallengeSuite {
 				Name:               "stress_slow_consumer_30mb_backpressure",
 				Category:           "stress",
 				Description:        "Stream 30 MB through proxy to throttled reader in bounded RSS without drops",
-				Timeout:            30 * time.Second,
+				Timeout:            45 * time.Second,
 				MaxWorkingRSSBytes: 24 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 24 * mib64,

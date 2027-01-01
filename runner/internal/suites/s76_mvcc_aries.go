@@ -52,9 +52,9 @@ func s76MVCCAries() ChallengeSuite {
 					Category:           "stress",
 					Description:        "15-round SIGKILL during concurrent transfers preserving exact sum balance and secondary index consistency",
 					Timeout:            60 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					MaxWorkingRSSBytes: 64 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 64 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s76MakeStress(3, 40),

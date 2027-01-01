@@ -46,11 +46,11 @@ func s73BM25Search() ChallengeSuite {
 					Category:           "stress",
 					Description:        "2,000 vs 20,000 JSONL docs + 500 batch queries verifying skip-pointer galloping and <45% postings compression",
 					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
-							MaxRatio:        20.0,
+							MaxRatio:        25.0,
 							SmallCustomRun:  s73MakeStress(2000, 100),
 							MinBaseDuration: 20 * time.Millisecond,
 						},

@@ -65,7 +65,7 @@ func s54RESPServer() ChallengeSuite {
 				Name:               "stress_pipeline_20k_ops_and_ttl",
 				Category:           "stress",
 				Description:        "20k pipelined SET/GET/INCR/LPUSH/HSET operations with active TTL eviction",
-				Timeout:            25 * time.Second,
+				Timeout:            30 * time.Second,
 				MaxWorkingRSSBytes: 48 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 48 * mib64,

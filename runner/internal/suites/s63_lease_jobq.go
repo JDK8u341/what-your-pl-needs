@@ -64,10 +64,10 @@ func s63LeaseJobq() ChallengeSuite {
 					Name:               "stress_priority_lease_and_recovery",
 					Category:           "stress",
 					Description:        "N=200 vs 10N=2000 jobs across concurrent workers with lease expiry and restart recovery",
-					Timeout:            35 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s63MakeStressRun(200),

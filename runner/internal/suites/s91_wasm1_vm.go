@@ -343,7 +343,7 @@ func s91Cases() []TestCase {
 			Timeout:     45 * time.Second,
 			CustomRun:   s91MakeStress(1_000_000),
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 32 * mib64,
+				MaxWorkingRSSBytes: 48 * mib64,
 				Scaling: &ScalingSpec{
 					SmallCustomRun: s91MakeStress(100_000),
 					MaxRatio:       25.0,

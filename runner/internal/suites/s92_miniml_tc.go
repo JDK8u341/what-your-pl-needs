@@ -152,7 +152,7 @@ let score c =
 			Timeout:     45 * time.Second,
 			CustomRun:   s92MakeStress(20000),
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 64 * mib64,
+				MaxWorkingRSSBytes: 48 * mib64,
 				Scaling: &ScalingSpec{
 					SmallCustomRun: s92MakeStress(2000),
 					MaxRatio:       25.0,

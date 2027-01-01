@@ -60,7 +60,7 @@ func s52HTTP1Server() ChallengeSuite {
 				Name:               "stress_32_concurrent_clients_requests",
 				Category:           "stress",
 				Description:        "32 concurrent persistent HTTP/1.1 clients exchanging static files and chunked echoes",
-				Timeout:            25 * time.Second,
+				Timeout:            30 * time.Second,
 				MaxWorkingRSSBytes: 40 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 40 * mib64,

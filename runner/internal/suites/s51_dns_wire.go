@@ -57,10 +57,10 @@ func s51DNSWire() ChallengeSuite {
 				Name:               "stress_1000_concurrent_queries_and_timeouts",
 				Category:           "stress",
 				Description:        "1000 concurrent DNS queries with deterministic packet drops and retries",
-				Timeout:            60 * time.Second,
-				MaxWorkingRSSBytes: 24 * mib64,
+				Timeout:            30 * time.Second,
+				MaxWorkingRSSBytes: 32 * mib64,
 				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 24 * mib64,
+					MaxWorkingRSSBytes: 32 * mib64,
 					Scaling: &ScalingSpec{
 						MaxRatio:        25.0,
 						SmallCustomRun:  s51RunStressScaled(100),

@@ -59,7 +59,7 @@ func s55WSServer() ChallengeSuite {
 				Name:               "stress_ws_10_rooms_10k_frames",
 				Category:           "stress",
 				Description:        "10 rooms x 20 clients delivering 10k WebSocket frames without deadlock or RSS growth",
-				Timeout:            25 * time.Second,
+				Timeout:            30 * time.Second,
 				MaxWorkingRSSBytes: 48 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 48 * mib64,

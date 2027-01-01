@@ -278,7 +278,7 @@ let main = (sum_to 200000 0) + (c2 - 129)
 			Name:        "stress_miniml_wasm_100k_gc",
 			Category:    CategoryStress,
 			Description: "100,000 vs 10,000 GC-reclaimed allocations in 4 MiB Wasm linear memory",
-			Timeout:     45 * time.Second,
+			Timeout:     60 * time.Second,
 			CustomRun:   s93MakeStress(100_000),
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 48 * mib64,

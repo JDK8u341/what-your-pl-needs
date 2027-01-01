@@ -47,9 +47,9 @@ func s80PropGraph() ChallengeSuite {
 					Category:           "stress",
 					Description:        "10k/40k vs 100k/400k nodes/edges import, reopen, Cypher *1..5, Dijkstra, and iterative SCC within 128 MiB RSS",
 					Timeout:            60 * time.Second,
-					MaxWorkingRSSBytes: 128 * mib64,
+					MaxWorkingRSSBytes: 96 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 128 * mib64,
+						MaxWorkingRSSBytes: 96 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s80MakeStress(10000, 40000),

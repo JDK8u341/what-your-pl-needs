@@ -51,10 +51,10 @@ func s79ArtifactReg() ChallengeSuite {
 					Name:               "stress_10mb_chunked_concurrent_gc",
 					Category:           "stress",
 					Description:        "1 MiB vs 10 MiB concurrent multi-chunk uploads, rapid atomic tag flips, and concurrent online GC",
-					Timeout:            55 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s79MakeStress(1),

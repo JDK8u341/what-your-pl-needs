@@ -46,12 +46,12 @@ func s72LSMStore() ChallengeSuite {
 					Name:               "stress_100k_writes_bloom_and_space_amp",
 					Category:           "stress",
 					Description:        "10,000 vs 100,000 writes + overwrites + deletes + compaction verifying Bloom <2% FP and bounded space amplification",
-					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
-							MaxRatio:        20.0,
+							MaxRatio:        25.0,
 							SmallCustomRun:  s72MakeStress(10000),
 							MinBaseDuration: 20 * time.Millisecond,
 						},

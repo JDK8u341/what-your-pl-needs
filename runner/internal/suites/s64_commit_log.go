@@ -65,7 +65,7 @@ func s64CommitLog() ChallengeSuite {
 					Name:               "stress_partition_throughput_and_recovery",
 					Category:           "stress",
 					Description:        "N=500 vs 10N=5000 records across 4 partitions with rolling segments and restart read-back",
-					Timeout:            35 * time.Second,
+					Timeout:            60 * time.Second,
 					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 32 * mib64,

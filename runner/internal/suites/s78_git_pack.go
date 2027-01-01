@@ -49,10 +49,10 @@ func s78GitPack() ChallengeSuite {
 					Name:               "stress_100_commits_repack_and_verify",
 					Category:           "stress",
 					Description:        "10 vs 100 incremental commits + repack --prune + verify-pack + log",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s78MakeStress(10),

@@ -48,12 +48,12 @@ func s74ColumnarTS() ChallengeSuite {
 					Name:               "stress_500k_rows_compression_and_pruning",
 					Category:           "stress",
 					Description:        "50,000 vs 500,000 time-series rows verifying <=25% CSV size and bounded RSS",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 64 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 64 * mib64,
 						Scaling: &ScalingSpec{
-							MaxRatio:        20.0,
+							MaxRatio:        25.0,
 							SmallCustomRun:  s74MakeStress(50000),
 							MinBaseDuration: 20 * time.Millisecond,
 						},

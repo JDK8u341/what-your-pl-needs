@@ -64,10 +64,10 @@ func s65SuperviseTree() ChallengeSuite {
 					Name:               "stress_high_frequency_crash_storms",
 					Category:           "stress",
 					Description:        "N=200 vs 10N=2000 rapid worker echoes and crashes across nested tree",
-					Timeout:            35 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s65MakeStressRun(200),

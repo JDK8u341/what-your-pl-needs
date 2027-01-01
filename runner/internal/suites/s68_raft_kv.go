@@ -51,7 +51,7 @@ func s68RaftKV() ChallengeSuite {
 					Name:               "stress_5node_partition_linearizability",
 					Category:           "stress",
 					Description:        "5-node Raft N=80 vs 10N=800 concurrent reads/writes/CAS under partitions & leader kills checked with Wing-Gong CheckLinearizability",
-					Timeout:            45 * time.Second,
+					Timeout:            60 * time.Second,
 					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 48 * mib64,

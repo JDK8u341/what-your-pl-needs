@@ -48,7 +48,7 @@ func s57RUDPStream() ChallengeSuite {
 				Name:               "stress_chaos_1mb_multi_session",
 				Category:           "stress",
 				Description:        "Transfer 1 MB across 8 sessions under 10% packet loss with wire amplification <= 2.5x",
-				Timeout:            30 * time.Second,
+				Timeout:            45 * time.Second,
 				MaxWorkingRSSBytes: 40 * mib64,
 				Stress: &StressSpec{
 					MaxWorkingRSSBytes: 40 * mib64,

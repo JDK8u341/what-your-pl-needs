@@ -228,7 +228,7 @@ func s96Cases() []TestCase {
 			Name:        "stress_pubgrub_100_version_cliff",
 			Category:    CategoryStress,
 			Description: "Solve 100-version vs 10-version backtracking cliff in polynomial time",
-			Timeout:     45 * time.Second,
+			Timeout:     15 * time.Second,
 			CustomRun:   s96MakeStress(100),
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 48 * mib64,
