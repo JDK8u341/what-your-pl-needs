@@ -9,8 +9,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
-	"sync/atomic"
+
 	"time"
 )
 
@@ -24,52 +25,54 @@ func s59MQTTBroker() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-08", "DP-09", "DP-11"},
 		Reuses:          []int{20, 26, 40, 47, 54},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "connect_pub_sub_qos0_and_retained",
-				Category:    "smoke",
-				Description: "Connect MQTT 3.1.1 clients, deliver QoS 0 pub/sub, and store/clear retained messages",
-				Timeout:     10 * time.Second,
-				CustomRun:   s59RunSmokeAndRetained,
-			},
-			{
-				Name:        "oasis_20_wildcard_and_sys_matrix",
-				Category:    "conformance",
-				Description: "Enforce OASIS §4.7 topic trie matching (+, #, a/# matching a, $SYS isolation) and reject invalid filters",
-				Timeout:     10 * time.Second,
-				CustomRun:   s59RunOASISMatrix,
-			},
-			{
-				Name:        "qos2_disconnect_before_pubrel_exact_once",
-				Category:    "conformance",
-				Description: "Guarantee QoS 2 exact-once delivery across DUP retry + PUBREL + WAL restart recovery",
-				Timeout:     12 * time.Second,
-				CustomRun:   s59RunQoS2ExactOnce,
-			},
-			{
-				Name:        "lwt_clean_disconnect_vs_drop_and_keepalive",
-				Category:    "adversarial",
-				Description: "Suppress LWT on clean DISCONNECT, fire LWT on abrupt drop and 1.5*KeepAlive timeout",
-				Timeout:     10 * time.Second,
-				CustomRun:   s59RunLWTAndKeepAlive,
-			},
-			{
-				Name:               "stress_mqtt_fanout_10k_msgs",
-				Category:           "stress",
-				Description:        "10 publishers x 10 subscribers fanout (10k deliveries) with 0 lost messages",
-				Timeout:            35 * time.Second,
-				MaxWorkingRSSBytes: 48 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 48 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s59RunStressScaled(5, 4, 50),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "connect_pub_sub_qos0_and_retained",
+					Category:    "smoke",
+					Description: "Connect MQTT 3.1.1 clients, deliver QoS 0 pub/sub, and store/clear retained messages",
+					Timeout:     10 * time.Second,
+					CustomRun:   s59RunSmokeAndRetained,
 				},
-				CustomRun: s59RunStressScaled(10, 10, 100),
-			},
-		} },
+				{
+					Name:        "oasis_20_wildcard_and_sys_matrix",
+					Category:    "conformance",
+					Description: "Enforce OASIS §4.7 topic trie matching (+, #, a/# matching a, $SYS isolation) and reject invalid filters",
+					Timeout:     10 * time.Second,
+					CustomRun:   s59RunOASISMatrix,
+				},
+				{
+					Name:        "qos2_disconnect_before_pubrel_exact_once",
+					Category:    "conformance",
+					Description: "Guarantee QoS 2 exact-once delivery across DUP retry + PUBREL + WAL restart recovery",
+					Timeout:     12 * time.Second,
+					CustomRun:   s59RunQoS2ExactOnce,
+				},
+				{
+					Name:        "lwt_clean_disconnect_vs_drop_and_keepalive",
+					Category:    "adversarial",
+					Description: "Suppress LWT on clean DISCONNECT, fire LWT on abrupt drop and 1.5*KeepAlive timeout",
+					Timeout:     10 * time.Second,
+					CustomRun:   s59RunLWTAndKeepAlive,
+				},
+				{
+					Name:               "stress_mqtt_fanout_10k_msgs",
+					Category:           "stress",
+					Description:        "10 publishers x 10 subscribers fanout (10k deliveries) with 0 lost messages",
+					Timeout:            35 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 48 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s59RunStressScaled(1000),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s59RunStressScaled(10000),
+				},
+			}
+		},
 	}
 }
 
@@ -601,7 +604,7 @@ func s59RunLWTAndKeepAlive(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "clean DISCONNECT LWT suppression + drop/keepalive LWT trigger verified"}
 }
 
-func s59RunStressScaled(pubs, subs, msgsPerPub int) func(CustomRunContext) CustomRunResult {
+func s59RunStressScaled(total int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
 		proc, err := ctx.StartManaged(ManagedProcSpec{
@@ -618,76 +621,142 @@ func s59RunStressScaled(pubs, subs, msgsPerPub int) func(CustomRunContext) Custo
 			return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
 		}
 
-		totalPerSub := pubs * msgsPerPub
-		subConns := make([]net.Conn, subs)
-		subBRs := make([]*bufio.Reader, subs)
-		for i := 0; i < subs; i++ {
-			c, br, derr := s59DialClient(ctx, addr, fmt.Sprintf("sub_%d", i), true, 30, "", "")
-			if derr != nil {
-				_ = s6StopGracefully(proc, 2*time.Second)
-				return CustomRunResult{Passed: false, Message: derr.Error()}
+		const pubs, subs = 10, 10
+		msgsPerPub := total / pubs
+		var conns []net.Conn
+		stop := func() {
+			for _, c := range conns {
+				_ = c.Close()
 			}
-			_, _ = c.Write(s59SubscribePacket(1, struct {
-				Topic string
-				QoS   byte
-			}{"fanout/#", 0}))
-			_, _ = s59ReadPacket(br)
-			_ = c.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 20*time.Second)))
-			subConns[i] = c
-			subBRs[i] = br
 		}
-
-		var received atomic.Int64
-		var errCount atomic.Int64
-		var subWG sync.WaitGroup
-		subWG.Add(subs)
-		for i := 0; i < subs; i++ {
-			go func(c net.Conn, br *bufio.Reader) {
-				defer subWG.Done()
-				defer c.Close()
-				for k := 0; k < totalPerSub; k++ {
-					p, rerr := s59ReadPacket(br)
-					if rerr != nil || p.Type != 3 {
-						errCount.Add(1)
+		defer stop()
+		failSetup := func(e error) CustomRunResult {
+			stop()
+			out := s6StopGracefully(proc, 2*time.Second)
+			return CustomRunResult{Message: e.Error(), Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
+		}
+		type mqttConn struct {
+			net.Conn
+			br *bufio.Reader
+		}
+		clients := make([]mqttConn, 0, subs)
+		type filter = struct {
+			Topic string
+			QoS   byte
+		}
+		for id := 0; id < subs; id++ {
+			c, br, e := s59DialClient(ctx, addr, fmt.Sprintf("s%d", id), true, 30, "", "")
+			if e != nil {
+				return failSetup(e)
+			}
+			conns = append(conns, c)
+			_ = c.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 25*time.Second)))
+			filters := make([]filter, 20)
+			for k := range filters {
+				filters[k] = filter{fmt.Sprintf("bench/%d/+/slot%d", id, k), 1}
+			}
+			sub := s59SubscribePacket(1, filters...)
+			_, e = c.Write(sub)
+			if e != nil {
+				return failSetup(e)
+			}
+			ack, e := s59ReadPacket(br)
+			if e != nil || ack.Type != 9 || len(ack.Body) != 22 || binary.BigEndian.Uint16(ack.Body) != 1 {
+				return failSetup(fmt.Errorf("bad SUBACK %d: %v", id, e))
+			}
+			for _, rc := range ack.Body[2:] {
+				if rc != 1 {
+					return failSetup(fmt.Errorf("subscription denied QoS 1"))
+				}
+			}
+			clients = append(clients, mqttConn{c, br})
+		}
+		var mu sync.Mutex
+		var first error
+		var wg sync.WaitGroup
+		record := func(e error) {
+			mu.Lock()
+			if first == nil {
+				first = e
+			}
+			mu.Unlock()
+		}
+		payload := func(pub, i int) string { return fmt.Sprintf("message:%d:%d:", pub, i) + strings.Repeat("x", 130) }
+		for id, sub := range clients {
+			wg.Add(1)
+			go func(id int, s mqttConn) {
+				defer wg.Done()
+				seen := map[string]bool{}
+				for len(seen) < total/subs {
+					p, e := s59ReadPacket(s.br)
+					if e != nil {
+						record(e)
 						return
 					}
-					received.Add(1)
+					topic, pid, qos, retain, body, e := s59ParsePublish(p)
+					var pub, i int
+					if e != nil || pid == 0 || qos != 1 || retain {
+						record(fmt.Errorf("invalid QoS1 dispatch at sub %d", id))
+						return
+					}
+					if _, e := fmt.Sscanf(string(body), "message:%d:%d:", &pub, &i); e != nil || pub < 0 || pub >= pubs || i < 0 || i >= msgsPerPub || i%subs != id || string(body) != payload(pub, i) || topic != fmt.Sprintf("bench/%d/p%d/slot%d", id, pub, (i/subs)%20) {
+						record(fmt.Errorf("wrong topic or payload at subscriber %d", id))
+						return
+					}
+					if seen[string(body)] && p.Flags&8 == 0 {
+						record(fmt.Errorf("unmarked duplicate at subscriber %d", id))
+						return
+					}
+					seen[string(body)] = true
+					if _, e = s.Write(s59BuildPacket(4, 0, []byte{byte(pid >> 8), byte(pid)})); e != nil {
+						record(e)
+						return
+					}
 				}
-			}(subConns[i], subBRs[i])
+			}(id, sub)
 		}
-
-		var pubWG sync.WaitGroup
-		pubWG.Add(pubs)
-		for p := 0; p < pubs; p++ {
-			go func(pid int) {
-				defer pubWG.Done()
-				pc, _, derr := s59DialClient(ctx, addr, fmt.Sprintf("pub_%d", pid), true, 30, "", "")
-				if derr != nil {
-					errCount.Add(1)
+		for id := 0; id < pubs; id++ {
+			wg.Add(1)
+			go func(pub int) {
+				defer wg.Done()
+				c, br, e := s59DialClient(ctx, addr, fmt.Sprintf("p%d", pub), true, 30, "", "")
+				if e != nil {
+					record(e)
 					return
 				}
-				defer pc.Close()
-				_ = pc.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 20*time.Second)))
-				topic := fmt.Sprintf("fanout/p%d", pid)
-				for m := 0; m < msgsPerPub; m++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 25*time.Second)))
+				for i := 0; i < msgsPerPub; i++ {
+					pid := uint16(i + 1)
+					topic := fmt.Sprintf("bench/%d/p%d/slot%d", i%subs, pub, (i/subs)%20)
+					p := s59PublishPacket(topic, []byte(payload(pub, i)), 1, false, false, pid)
+					if i == 0 {
+						for _, v := range p[:3] {
+							if _, e = c.Write([]byte{v}); e != nil {
+								record(e)
+								return
+							}
+						}
+						p = p[3:]
+					}
+					if _, e = c.Write(p); e != nil {
+						record(e)
 						return
 					}
-					if _, werr := pc.Write(s59PublishPacket(topic, []byte("payload"), 0, false, false, 0)); werr != nil {
-						errCount.Add(1)
+					ack, e := s59ReadPacket(br)
+					if e != nil || ack.Type != 4 || len(ack.Body) != 2 || binary.BigEndian.Uint16(ack.Body) != pid {
+						record(fmt.Errorf("PUBACK mismatch for %d:%d: %v", pub, i, e))
 						return
 					}
 				}
-			}(p)
+			}(id)
 		}
-		pubWG.Wait()
-		subWG.Wait()
+		wg.Wait()
+		stop()
 		out := s6StopGracefully(proc, 4*time.Second)
-
-		wantTotal := int64(subs * totalPerSub)
-		if errCount.Load() > 0 || received.Load() != wantTotal || out.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("received=%d/%d errs=%d exit=%d", received.Load(), wantTotal, errCount.Load(), out.ExitCode)}
+		if first != nil || out.ExitCode != 0 {
+			return CustomRunResult{Message: fmt.Sprintf("MQTT fanout: %v; exit=%d", first, out.ExitCode), Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d pubs x %d subs delivered %d MQTT messages", pubs, subs, wantTotal)}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d QoS1 payloads, 20 clients / 200 wildcard filters", total)}
 	}
 }

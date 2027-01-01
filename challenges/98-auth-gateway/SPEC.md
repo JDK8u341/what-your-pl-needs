@@ -47,7 +47,7 @@ Unknown subcommand or invalid config/flags → diagnostic to `stderr`, exit `2`.
    - `GET /oauth/authorize?client_id=...&redirect_uri=...&code_challenge=...&code_challenge_method=S256&scope=...&user=...` → issues single-use Authorization Code.
    - `POST /oauth/token` (`code`, `code_verifier`, optional `totp_code`) → validates `BASE64URL(SHA256(code_verifier)) == code_challenge`, rejects replayed/used codes, verifies RFC 6238 TOTP (rejecting expired or already-used step codes within window!), issues `EdDSA` (or `HS256`) JWT with `kid`, `iss`, `aud`, `sub`, `roles`, `iat`, `nbf`, `exp`.
    - `POST /_admin/rotate-key` (or config reload) → adds new active `kid` while preserving/revoking previous `kid`s per policy.
-   - `GET /audit/log` → returns hash-chained audit records (`entry_sha256 = SHA256(prev_sha256 || canonical_event)`).
+   - `GET /audit/log` → returns `{"records":[...],"valid":true|false}` in chronological order. Each record has a zero-based integer `seq`, integer `ts_unix`, string `event`, `subject`, `path`, integer HTTP `status`, and lowercase hex `prev_sha256` and `entry_sha256`. The initial previous hash is 64 ASCII zeroes. Hash the UTF-8 bytes of `prev_sha256|seq|ts_unix|event|subject|path|status` (literal pipes, integers in decimal without padding, no newline) with SHA-256. Each later record carries the preceding entry hash.
 2. **Zero-Trust Proxy & 9 CVE Hardening Rules**:
    Before evaluating RBAC/ABAC rules in `<POLICY.toml>` and forwarding to upstream via `#56 proxyx`:
    - **Rule 1 (`alg: "none"`)**: Reject any JWT with `alg == "none"` (`401`).

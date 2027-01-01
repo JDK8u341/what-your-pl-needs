@@ -29,52 +29,54 @@ func s60BittorrentPeer() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-07", "DP-09", "DP-10"},
 		Reuses:          []int{6, 12, 24, 53, 55},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "bencode_strict_and_info_hash",
-				Category:    "smoke",
-				Description: "Compute canonical Bencode SHA-1 info_hash and reject non-canonical Bencode encodings",
-				Timeout:     8 * time.Second,
-				CustomRun:   s60RunBencodeStrict,
-			},
-			{
-				Name:        "swarm_download_and_sha1_verification",
-				Category:    "conformance",
-				Description: "Download multi-piece torrent from 2 seeders via HTTP tracker and verify SHA-256",
-				Timeout:     15 * time.Second,
-				CustomRun:   s60RunSwarmDownload,
-			},
-			{
-				Name:        "peer_disconnect_and_byzantine_poison",
-				Category:    "adversarial",
-				Description: "Ban poisoned SHA-1 peer, survive disconnect, and re-fetch verified piece from honest peer",
-				Timeout:     15 * time.Second,
-				CustomRun:   s60RunByzantineAndDisconnect,
-			},
-			{
-				Name:        "corrupt_torrent_and_unreachable_tracker",
-				Category:    "adversarial",
-				Description: "Exit non-zero cleanly on corrupt .torrent or unreachable tracker without hanging",
-				Timeout:     10 * time.Second,
-				CustomRun:   s60RunCorruptAndUnreachable,
-			},
-			{
-				Name:               "stress_swarm_2mb_multi_peer_faults",
-				Category:           "stress",
-				Description:        "Download 2.5 MB torrent across 3 seeders + 1 poisoned peer within bounded memory",
-				Timeout:            45 * time.Second,
-				MaxWorkingRSSBytes: 48 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 48 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s60RunStressScaled(2, 256*1024),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "bencode_strict_and_info_hash",
+					Category:    "smoke",
+					Description: "Compute canonical Bencode SHA-1 info_hash and reject non-canonical Bencode encodings",
+					Timeout:     8 * time.Second,
+					CustomRun:   s60RunBencodeStrict,
 				},
-				CustomRun: s60RunStressScaled(3, 2560*1024),
-			},
-		} },
+				{
+					Name:        "swarm_download_and_sha1_verification",
+					Category:    "conformance",
+					Description: "Download multi-piece torrent from 2 seeders via HTTP tracker and verify SHA-256",
+					Timeout:     15 * time.Second,
+					CustomRun:   s60RunSwarmDownload,
+				},
+				{
+					Name:        "peer_disconnect_and_byzantine_poison",
+					Category:    "adversarial",
+					Description: "Ban poisoned SHA-1 peer, survive disconnect, and re-fetch verified piece from honest peer",
+					Timeout:     15 * time.Second,
+					CustomRun:   s60RunByzantineAndDisconnect,
+				},
+				{
+					Name:        "corrupt_torrent_and_unreachable_tracker",
+					Category:    "adversarial",
+					Description: "Exit non-zero cleanly on corrupt .torrent or unreachable tracker without hanging",
+					Timeout:     10 * time.Second,
+					CustomRun:   s60RunCorruptAndUnreachable,
+				},
+				{
+					Name:               "stress_swarm_2mb_multi_peer_faults",
+					Category:           "stress",
+					Description:        "Download 2.5 MB torrent across 3 seeders + 1 poisoned peer within bounded memory",
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 48 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s60RunStressScaled(2, 256*1024),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s60RunStressScaled(3, 2560*1024),
+				},
+			}
+		},
 	}
 }
 
@@ -544,6 +546,10 @@ func s60RunStressScaled(honestSeeders, fileBytes int) func(CustomRunContext) Cus
 		}
 		stopAll()
 
+		disk, err := os.ReadFile(outFile)
+		if err != nil || sha256.Sum256(disk) != sha256.Sum256(data) {
+			return CustomRunResult{Message: "downloaded file is missing or differs from torrent payload", PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: len(procs) + 1}
+		}
 		var dj s60DownloadJSON
 		if dlOut.StartErr != nil || dlOut.ExitCode != 0 || json.Unmarshal(dlOut.Stdout, &dj) != nil || !dj.OK || dj.Bytes != int64(fileBytes) || dj.SHA256 != wantHex {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: len(procs) + 1, Message: fmt.Sprintf("stress download failed: exit=%d out=%s stderr=%s", dlOut.ExitCode, string(dlOut.Stdout), string(dlOut.Stderr))}
@@ -553,7 +559,7 @@ func s60RunStressScaled(honestSeeders, fileBytes int) func(CustomRunContext) Cus
 			Duration:        time.Since(start),
 			PeakRSSBytes:    peak,
 			InvocationCount: len(procs) + 1,
-			Message:           fmt.Sprintf("swarm downloaded %d bytes across %d honest + 1 poisoned peer (banned=%d)", fileBytes, honestSeeders, dj.BannedPeers),
+			Message:         fmt.Sprintf("swarm downloaded %d bytes across %d honest + 1 poisoned peer (banned=%d)", fileBytes, honestSeeders, dj.BannedPeers),
 		}
 	}
 }

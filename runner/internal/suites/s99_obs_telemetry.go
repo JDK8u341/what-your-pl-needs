@@ -84,6 +84,10 @@ func s99MakeStress(numSeries int) func(CustomRunContext) CustomRunResult {
 			}
 		}
 
+		if e := s99CheckCardinality(cl, base, 512, numSeries); e != nil {
+			_ = proc.Kill()
+			return CustomRunResult{Message: e.Error()}
+		}
 		traceID := "4bf92f3577b34da6a3ce929d0e0e4799"
 		stT, _, perr := s98DoAuthRequest(cl, "POST", base+"/api/v1/traces/ingest", "", string(s99Build1000ShuffledSpans(traceID)))
 		if perr != nil || stT != 200 {
@@ -309,6 +313,10 @@ req_dur_bucket{le="+Inf"} 250 1700000020000
 						return CustomRunResult{Message: fmt.Sprintf("bomb ingest failed st=%d body=%s", st, string(b))}
 					}
 				}
+				if e := s99CheckCardinality(cl, base, 512, 10000); e != nil {
+					_ = proc.Kill()
+					return CustomRunResult{Message: e.Error()}
+				}
 				stOk, _, _ := s98DoAuthRequest(cl, "GET", base+"/healthz", "", "")
 				out := s7StopGracefully(proc, 5*time.Second)
 				if stOk != 200 || out.ExitCode != 0 {
@@ -333,4 +341,23 @@ req_dur_bucket{le="+Inf"} 250 1700000020000
 			},
 		},
 	}
+}
+
+func s99CheckCardinality(cl *http.Client, base string, cap, offered int) error {
+	status, body, err := s98DoAuthRequest(cl, "POST", base+"/api/v1/metrics/ingest", "", "# EOF\n")
+	if err != nil || status != 200 {
+		return fmt.Errorf("cardinality statistics unavailable (status %d): %v", status, err)
+	}
+	var s struct {
+		Count   *int `json:"series_count"`
+		Dropped *int `json:"dropped_series_total"`
+	}
+	if err := json.Unmarshal(body, &s); err != nil {
+		return err
+	}
+	// Implementations may allocate one explicit overflow sentinel.
+	if s.Count == nil || *s.Count < cap || *s.Count > cap+1 || s.Dropped == nil || *s.Dropped < offered-cap {
+		return fmt.Errorf("cap %d on %d unique series not enforced: %s", cap, offered, body)
+	}
+	return nil
 }

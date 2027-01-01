@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"time"
 )
@@ -27,73 +28,75 @@ func s53HTTP1Client() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-06", "DP-07", "DP-08"},
 		Reuses:          []int{7, 11, 12, 23, 27, 51, 52},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "pool_reuse_100_requests_max_4_conns",
-				Category:    "conformance",
-				Description: "100 sequential requests to 1 origin reuse <= 4 persistent TCP connections",
-				Timeout:     12 * time.Second,
-				CustomRun:   s53RunPoolReuse,
-			},
-			{
-				Name:        "stale_fin_retry_and_redirects",
-				Category:    "conformance",
-				Description: "Retry idempotent GET on stale FIN and enforce 301/303/307 redirect semantics",
-				Timeout:     12 * time.Second,
-				CustomRun:   s53RunStaleFINAndRedirects,
-			},
-			{
-				Name:        "rfc6265_cookie_domain_path_isolation",
-				Category:    "conformance",
-				Description: "Scope cookies strictly by RFC 6265 domain/path using --dns-server isolation",
-				Timeout:     12 * time.Second,
-				CustomRun:   s53RunCookieIsolation,
-			},
-			{
-				Name:        "redirect_loop_and_malformed_server",
-				Category:    "adversarial",
-				Description: "Reject redirect loops and malformed HTTP responses cleanly without hanging",
-				Timeout:     10 * time.Second,
-				CustomRun:   s53RunAdversarial,
-			},
-			{
-				Name:               "stress_50mb_chunked_gzip_stream",
-				Category:           "stress",
-				Description:        "Stream and gunzip a 50 MB chunked response in bounded memory verifying SHA-256",
-				Timeout:            45 * time.Second,
-				MaxWorkingRSSBytes: 24 * mib64,
-				Stress: &StressSpec{
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "pool_reuse_100_requests_max_4_conns",
+					Category:    "conformance",
+					Description: "100 sequential requests to 1 origin reuse <= 4 persistent TCP connections",
+					Timeout:     12 * time.Second,
+					CustomRun:   s53RunPoolReuse,
+				},
+				{
+					Name:        "stale_fin_retry_and_redirects",
+					Category:    "conformance",
+					Description: "Retry idempotent GET on stale FIN and enforce 301/303/307 redirect semantics",
+					Timeout:     12 * time.Second,
+					CustomRun:   s53RunStaleFINAndRedirects,
+				},
+				{
+					Name:        "rfc6265_cookie_domain_path_isolation",
+					Category:    "conformance",
+					Description: "Scope cookies strictly by RFC 6265 domain/path using --dns-server isolation",
+					Timeout:     12 * time.Second,
+					CustomRun:   s53RunCookieIsolation,
+				},
+				{
+					Name:        "redirect_loop_and_malformed_server",
+					Category:    "adversarial",
+					Description: "Reject redirect loops and malformed HTTP responses cleanly without hanging",
+					Timeout:     10 * time.Second,
+					CustomRun:   s53RunAdversarial,
+				},
+				{
+					Name:               "stress_50mb_chunked_gzip_stream",
+					Category:           "stress",
+					Description:        "Stream and gunzip a 50 MB chunked response in bounded memory verifying SHA-256",
+					Timeout:            45 * time.Second,
 					MaxWorkingRSSBytes: 24 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s53RunStressGzipScaled(5 * 1024 * 1024),
-						MinBaseDuration: 30 * time.Millisecond,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 24 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s53RunStressGzipScaled(5 * 1024 * 1024),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
 					},
+					CustomRun: s53RunStressGzipScaled(50 * 1024 * 1024),
 				},
-				CustomRun: s53RunStressGzipScaled(50 * 1024 * 1024),
-			},
-			{
-				Name:               "stress_300_requests_low_fd",
-				Category:           "stress",
-				Description:        "300 requests across 5 distinct ports verifying pool eviction without FD exhaustion",
-				Timeout:            30 * time.Second,
-				MaxWorkingRSSBytes: 24 * mib64,
-				Stress: &StressSpec{
+				{
+					Name:               "stress_300_requests_low_fd",
+					Category:           "stress",
+					Description:        "300 requests across 5 distinct ports verifying pool eviction without FD exhaustion",
+					Timeout:            30 * time.Second,
 					MaxWorkingRSSBytes: 24 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 24 * mib64,
+					},
+					CustomRun: s53RunStressLowFD,
 				},
-				CustomRun: s53RunStressLowFD,
-			},
-		} },
+			}
+		},
 	}
 }
 
 type s53BatchResult struct {
-	OK          bool   `json:"ok"`
-	Status      int    `json:"status"`
-	BodyLen     int64  `json:"body_len"`
-	BodySHA256  string `json:"body_sha256"`
-	FinalURL    string `json:"final_url"`
-	Error       string `json:"error"`
+	OK         bool   `json:"ok"`
+	Status     int    `json:"status"`
+	BodyLen    int64  `json:"body_len"`
+	BodySHA256 string `json:"body_sha256"`
+	FinalURL   string `json:"final_url"`
+	Error      string `json:"error"`
 }
 
 func s53WriteBatchFile(dir, name string, reqs []map[string]any) (string, error) {
@@ -437,6 +440,16 @@ func s53RunStressGzipScaled(rawBytes int) func(CustomRunContext) CustomRunResult
 		if out.StartErr != nil || out.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("stream request failed: exit=%d err=%v stderr=%s", out.ExitCode, out.StartErr, string(out.Stderr))}
 		}
+		disk, err := os.Open(outFile)
+		if err != nil {
+			return CustomRunResult{Message: fmt.Sprintf("missing --out file: %v", err), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
+		}
+		diskHash := sha256.New()
+		written, err := io.Copy(diskHash, disk)
+		disk.Close()
+		if err != nil || written != int64(rawBytes) || hex.EncodeToString(diskHash.Sum(nil)) != wantSum {
+			return CustomRunResult{Message: "--out file length or decoded contents differ", PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
+		}
 		var res s53BatchResult
 		if err := json.Unmarshal(out.Stdout, &res); err != nil || res.Status != 200 || res.BodyLen != int64(rawBytes) || res.BodySHA256 != wantSum {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("stream hash/len mismatch: want=(%d,%s) got=%s", rawBytes, wantSum, string(out.Stdout))}
@@ -446,7 +459,7 @@ func s53RunStressGzipScaled(rawBytes int) func(CustomRunContext) CustomRunResult
 			Duration:        time.Since(start),
 			PeakRSSBytes:    out.PeakRSSBytes,
 			InvocationCount: 1,
-			Message:           fmt.Sprintf("streamed %d bytes gzip+chunked with SHA-256 verified", rawBytes),
+			Message:         fmt.Sprintf("streamed %d bytes gzip+chunked with SHA-256 verified", rawBytes),
 		}
 	}
 }
@@ -487,7 +500,11 @@ func s53RunStressLowFD(ctx CustomRunContext) CustomRunResult {
 		reqs[i] = map[string]any{"method": "GET", "url": fmt.Sprintf("http://%s/r/%d", addrs[i%ports], i)}
 	}
 	reqFile, _ := s53WriteBatchFile(dir, "reqs.json", reqs)
-	out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "batch", "--requests", reqFile), ctx.WorkDir, ctx.Env, nil, 20*time.Second)
+	argv := append(append([]string{}, ctx.BaseCmd...), "batch", "--requests", reqFile)
+	if runtime.GOOS != "windows" {
+		argv = append([]string{"/bin/sh", "-c", `ulimit -n 64 || exit 125; exec "$@"`, "wypn-low-fd"}, argv...)
+	}
+	out := ctx.RunProcess(argv, ctx.WorkDir, ctx.Env, nil, 20*time.Second)
 	if out.StartErr != nil || out.ExitCode != 0 {
 		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("low-fd batch failed: exit=%d err=%v stderr=%s", out.ExitCode, out.StartErr, string(out.Stderr))}
 	}
@@ -512,6 +529,6 @@ func s53RunStressLowFD(ctx CustomRunContext) CustomRunResult {
 		Duration:        time.Since(start),
 		PeakRSSBytes:    out.PeakRSSBytes,
 		InvocationCount: 1,
-		Message:           fmt.Sprintf("300 requests across 5 ports completed with %d total TCP accepts", totalAccepts),
+		Message:         fmt.Sprintf("300 requests across 5 ports completed with %d total TCP accepts", totalAccepts),
 	}
 }
