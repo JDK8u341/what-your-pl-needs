@@ -1147,17 +1147,20 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 	runtime.GC()
 	debug.FreeOSMemory()
 	const nidCacheLimit = 4096
-	edgeNIDs := make(map[string]uint32, nidCacheLimit)
+	type nidCacheEntry struct {
+		id    string
+		nid   uint32
+		valid bool
+	}
+	edgeNIDs := make([]nidCacheEntry, nidCacheLimit)
 	lookupEdgeNID := func(id string) (uint32, bool, error) {
-		if nid, ok := edgeNIDs[id]; ok {
-			return nid, true, nil
+		slot := &edgeNIDs[mapx.HashString64(id)&(nidCacheLimit-1)]
+		if slot.valid && slot.id == id {
+			return slot.nid, true, nil
 		}
 		nid, found, e := db.LookupNID(id)
 		if e == nil && found {
-			if len(edgeNIDs) >= nidCacheLimit {
-				clear(edgeNIDs)
-			}
-			edgeNIDs[id] = nid
+			*slot = nidCacheEntry{id: id, nid: nid, valid: true}
 		}
 		return nid, found, e
 	}
@@ -1181,7 +1184,7 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 	// Bound this cache so high-cardinality user data cannot make the cache
 	// itself proportional to the number of distinct edge properties.
 	type propLocation struct{ off, size uint32 }
-	propLocations := make(map[string]propLocation)
+	propLocations := mapx.NewStringMapCap[propLocation](1024)
 	const maxInternedProps = 1024
 	var edgeSeq uint32
 	emptyProps := []byte("{}")
@@ -1197,14 +1200,14 @@ func (db *GraphDB) Import(nodesPath, edgesPath, format string) (nodeCount int, e
 
 		var propOff, propLen uint32
 		if len(propsRaw) > 0 && string(propsRaw) != "{}" {
-			if loc, ok := propLocations[string(propsRaw)]; ok {
+			if loc, ok := propLocations.Get(string(propsRaw)); ok {
 				propOff, propLen = loc.off, loc.size
 			} else {
 				propOff = uint32(len(edgePropsArena))
 				propLen = uint32(len(propsRaw))
 				edgePropsArena = append(edgePropsArena, propsRaw...)
-				if len(propLocations) < maxInternedProps {
-					propLocations[string(propsRaw)] = propLocation{propOff, propLen}
+				if propLocations.Len() < maxInternedProps {
+					propLocations.Put(string(propsRaw), propLocation{propOff, propLen})
 				}
 			}
 		}

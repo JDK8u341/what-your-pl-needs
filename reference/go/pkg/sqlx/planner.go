@@ -584,17 +584,27 @@ func (p *Planner) PlanSelect(st *SelectStmt, outerSchema []BoundCol) (PlanNode, 
 			visible := append([]BoundCol{}, outSchema...)
 			schemas := make([][]BoundCol, len(st.OrderBy))
 			indexes := make([][]int, len(st.OrderBy))
-			hidden := make(map[int]int)
+			hidden := make([]int, len(fullSchema))
+			for i := range hidden {
+				hidden[i] = -1
+			}
 			for ki, ob := range st.OrderBy {
 				var refs []*ColRefExpr
 				collectExprColRefs(ob.Expr, &refs)
-				seen := make(map[[2]string]bool)
+				var seen [][2]string
 				for _, r := range refs {
 					key := [2]string{strings.ToLower(r.Table), strings.ToLower(r.Col)}
-					if seen[key] {
+					duplicateKey := false
+					for _, k := range seen {
+						if k == key {
+							duplicateKey = true
+							break
+						}
+					}
+					if duplicateKey {
 						continue
 					}
-					seen[key] = true
+					seen = append(seen, key)
 					idx, e := resolveColIndex(visible, r.Table, r.Col)
 					if e != nil {
 						si, se := resolveColIndex(fullSchema, r.Table, r.Col)
@@ -604,9 +614,8 @@ func (p *Planner) PlanSelect(st *SelectStmt, outerSchema []BoundCol) (PlanNode, 
 							}
 							return nil, e
 						}
-						var exists bool
-						idx, exists = hidden[si]
-						if !exists {
+						idx = hidden[si]
+						if idx < 0 {
 							idx = len(project.Cols)
 							sc := fullSchema[si]
 							project.Cols = append(project.Cols, sc)
