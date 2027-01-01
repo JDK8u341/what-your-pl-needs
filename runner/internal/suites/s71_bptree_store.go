@@ -43,7 +43,7 @@ func s71BPTreeStore() ChallengeSuite {
 					CustomRun:   s71RunAdversarial,
 				},
 				{
-					Name:               "stress_50k_ops_16_page_pool",
+					Name:               "stress_50k_ops_16page_pool",
 					Category:           "stress",
 					Description:        "5,000 vs 50,000 mixed put/get/delete/scan ops; verify every reply, five reopen checkpoints and the complete ordered state under a 16-page pool",
 					Timeout:            60 * time.Second,

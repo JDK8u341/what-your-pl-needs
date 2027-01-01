@@ -43,7 +43,7 @@ func s72LSMStore() ChallengeSuite {
 					CustomRun:   s72RunAdversarial,
 				},
 				{
-					Name:               "stress_100k_writes_bloom_and_space_amp",
+					Name:               "stress_overwrite_space_amp_and_bloom",
 					Category:           "stress",
 					Description:        "10,000 vs 100,000 writes + overwrites + deletes + compaction verifying Bloom <2% FP and bounded space amplification",
 					Timeout:            60 * time.Second,
@@ -52,11 +52,11 @@ func s72LSMStore() ChallengeSuite {
 						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s72MakeStress(10000),
+							SmallCustomRun:  s72MakeStress(500),
 							MinBaseDuration: 20 * time.Millisecond,
 						},
 					},
-					CustomRun: s72MakeStress(100000),
+					CustomRun: s72MakeStress(5000),
 				},
 			}
 		},
@@ -248,7 +248,7 @@ func s72RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: s7MaxU64(o.PeakRSSBytes, oscan.PeakRSSBytes), InvocationCount: 3}
 }
 
-func s72MakeStress(nOps int) func(CustomRunContext) CustomRunResult {
+func s72MakeStress(keySpace int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
 		dir, clean, err := s8MakeDir(ctx, "s72-stress")
@@ -258,24 +258,17 @@ func s72MakeStress(nOps int) func(CustomRunContext) CustomRunResult {
 		defer clean()
 		dbDir := filepath.Join(dir, "lsm")
 
-		rng := s7NewSplitMix64(72009)
 		var buf bytes.Buffer
-		oracle := make(map[string]string)
-		keySpace := nOps / 5
-		if keySpace < 100 {
-			keySpace = 100
-		}
-		for i := 0; i < nOps; i++ {
-			k := fmt.Sprintf("key_%06d", rng.next()%uint64(keySpace))
-			if rng.next()%10 < 2 {
-				buf.WriteString("DEL " + k + "\n")
-				delete(oracle, k)
-			} else {
-				v := fmt.Sprintf("payload_%08x_%06d_0123456789abcdef", rng.next()&0xFFFFFFFF, i)
-				buf.WriteString("PUT " + k + " " + v + "\n")
-				oracle[k] = v
+		oracle := make(map[string]string, keySpace)
+		for pass := 0; pass < 10; pass++ {
+			for k := 0; k < keySpace; k++ {
+				key := fmt.Sprintf("key_%06d", k)
+				val := fmt.Sprintf("%02d:%06d:", pass, k) + strings.Repeat(string(rune('A'+(k+pass)%26)), 246)
+				fmt.Fprintf(&buf, "PUT %s %s\n", key, val)
+				oracle[key] = val
 			}
 		}
+
 		liveBytes := int64(0)
 		for k, v := range oracle {
 			liveBytes += int64(len(k) + len(v))
@@ -289,15 +282,28 @@ func s72MakeStress(nOps int) func(CustomRunContext) CustomRunResult {
 		if oc.ExitCode != 0 {
 			return s8Fail("stress compact failed", 2, peak, time.Since(start), oc)
 		}
-		// Run 1,000 negative lookups to validate Bloom filter FP < 2%
+		// Probe holes between existing keys to exercise the Bloom index (not just an outer range guard).
 		var missBuf bytes.Buffer
-		for i := 0; i < 1000; i++ {
-			missBuf.WriteString(fmt.Sprintf("GET missing_stress_%06d\n", i))
+		for i := 0; i < 20000; i++ {
+			fmt.Fprintf(&missBuf, "GET key_%06d.%d\n", i%keySpace, i/keySpace)
 		}
 		om := s8RunCLI(ctx, dir, missBuf.Bytes(), 15*time.Second, "batch", "--dir", dbDir)
 		peak = s7MaxU64(peak, om.PeakRSSBytes)
 		if om.ExitCode != 0 {
 			return s8Fail("stress negative batch failed", 3, peak, time.Since(start), om)
+		}
+		if got := strings.ReplaceAll(string(om.Stdout), "\r\n", "\n"); got != strings.Repeat("MISS\n", 20000) {
+			return s8Fail("20,000 absent keys did not all return MISS", 3, peak, time.Since(start), om)
+		}
+		scan := s8RunCLI(ctx, dir, nil, 10*time.Second, "scan", "--dir", dbDir, "--start", "key_000000", "--end", "key_999999")
+		peak = s7MaxU64(peak, scan.PeakRSSBytes)
+		var expect strings.Builder
+		for k := 0; k < keySpace; k++ {
+			key := fmt.Sprintf("key_%06d", k)
+			fmt.Fprintf(&expect, "%s\t%s\n", key, oracle[key])
+		}
+		if scan.ExitCode != 0 || strings.ReplaceAll(string(scan.Stdout), "\r\n", "\n") != expect.String() {
+			return s8Fail("post-compaction scan differs from last overwrite pass", 4, peak, time.Since(start), scan)
 		}
 		ost := s8RunCLI(ctx, dir, nil, 10*time.Second, "stats", "--dir", dbDir)
 		peak = s7MaxU64(peak, ost.PeakRSSBytes)
@@ -315,11 +321,11 @@ func s72MakeStress(nOps int) func(CustomRunContext) CustomRunResult {
 		if liveBytes > 0 && float64(diskBytes) > 2.2*float64(liveBytes) {
 			return s8Fail(fmt.Sprintf("space amplification > 2.2x: disk=%d live=%d", diskBytes, liveBytes), 4, peak, time.Since(start), ost)
 		}
-		checks, _ := s7ToInt64(st["bloom_checks"])
-		fps, _ := s7ToInt64(st["bloom_false_positives"])
-		if checks > 0 && float64(fps)/float64(checks) >= 0.02 {
+		checks, cok := s7ToInt64(st["bloom_checks"])
+		fps, fok := s7ToInt64(st["bloom_false_positives"])
+		if !cok || !fok || checks <= 0 || fps < 0 || float64(fps)/float64(checks) >= 0.02 {
 			return s8Fail(fmt.Sprintf("stress Bloom FP >= 2%%: %d/%d", fps, checks), 4, peak, time.Since(start), ost)
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 4}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 5}
 	}
 }

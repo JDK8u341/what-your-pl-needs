@@ -45,7 +45,7 @@ func s74ColumnarTS() ChallengeSuite {
 					CustomRun:   s74RunAdversarial,
 				},
 				{
-					Name:               "stress_500k_rows_compression_and_pruning",
+					Name:               "stress_500k_telemetry_compression_and_olap",
 					Category:           "stress",
 					Description:        "50,000 vs 500,000 time-series rows verifying <=25% CSV size and bounded RSS",
 					Timeout:            60 * time.Second,
@@ -245,7 +245,11 @@ func s74MakeStress(nRows int) func(CustomRunContext) CustomRunResult {
 		hosts := []string{"prod-web-01", "prod-web-02", "prod-db-01", "prod-cache-01"}
 		var chunk bytes.Buffer
 		for i := 0; i < nRows; i++ {
-			chunk.WriteString(fmt.Sprintf("%d,%s,%.2f\n", int64(1700000000000)+int64(i)*1000000, hosts[i&3], 42.0+float64(i%8)*0.25))
+			cell := ""
+			if i%10 != 0 {
+				cell = fmt.Sprintf("%.2f", 42.+float64(i%8)*.25)
+			}
+			chunk.WriteString(fmt.Sprintf("%d,%s,%s\n", int64(1700000000000)+int64(i)*1000000, hosts[i&3], cell))
 			if chunk.Len() >= 64*1024 {
 				_, _ = f.Write(chunk.Bytes())
 				chunk.Reset()
@@ -257,7 +261,7 @@ func s74MakeStress(nRows int) func(CustomRunContext) CustomRunResult {
 		_ = f.Close()
 		csvStat, _ := os.Stat(csvPath)
 
-		oi := s8RunCLI(ctx, dir, nil, 40*time.Second, "ingest", "--input", csvPath, "--format", "csv", "--schema", schemaPath, "--out", colPath, "--row-group-rows", "8192")
+		oi := s8RunCLI(ctx, dir, nil, 40*time.Second, "ingest", "--input", csvPath, "--format", "csv", "--schema", schemaPath, "--out", colPath, "--row-group-rows", "512")
 		if oi.ExitCode != 0 {
 			return s8Fail("stress ingest failed", 1, oi.PeakRSSBytes, time.Since(start), oi)
 		}
@@ -285,10 +289,71 @@ func s74MakeStress(nRows int) func(CustomRunContext) CustomRunResult {
 		if len(rows) != 1 {
 			return s8Fail("stress query expected 1 agg row: "+string(oq.Stdout), 2, peak, time.Since(start), oq)
 		}
-		cnt, _ := s7ToInt64(rows[0].(map[string]any)["cnt"])
+		row, _ := rows[0].(map[string]any)
+		cnt, _ := s7ToInt64(row["cnt"])
+		scanned, sok := s7ToInt64(qm["row_groups_scanned"])
+		groups, gok := s7ToInt64(qm["row_groups_total"])
+		if !sok || !gok || groups != int64((nRows+511)/512) || scanned <= 0 || 20*scanned >= groups {
+			return s8Fail(fmt.Sprintf("zone map scanned %d/%d groups; require < 5%%", scanned, groups), 2, peak, time.Since(start), oq)
+		}
 		if cnt != 1000 {
 			return s8Fail(fmt.Sprintf("stress query count=%d want=1000", cnt), 2, peak, time.Since(start), oq)
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 2}
+
+		_ = s8WriteFile(qSpec, []byte(`{"time_bucket":{"col":"ts","interval":1000000000,"alias":"bucket"},"group_by":["host"],"aggs":[{"fn":"count","col":"*","alias":"cnt"},{"fn":"sum","col":"cpu","alias":"s"},{"fn":"avg","col":"cpu","alias":"a"}]}`))
+		agg := s8RunCLI(ctx, dir, nil, 20*time.Second, "query", "--file", colPath, "--spec", qSpec)
+		peak = s7MaxU64(peak, agg.PeakRSSBytes)
+		if agg.ExitCode != 0 {
+			return s8Fail("full group-by failed", 3, peak, time.Since(start), agg)
+		}
+		if err := s74Groups(agg.Stdout, nRows, hosts); err != nil {
+			return s8Fail(err.Error(), 3, peak, time.Since(start), agg)
+		}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 3}
 	}
+}
+
+func s74Groups(data []byte, n int, hosts []string) error {
+	m, err := s8ParseJSONObject(data)
+	if err != nil {
+		return err
+	}
+	rows, _ := m["rows"].([]any)
+	type key struct {
+		ts   int64
+		host string
+	}
+	type tally struct {
+		count, n int
+		sum      float64
+	}
+	want := map[key]tally{}
+	for i := 0; i < n; i++ {
+		k := key{(1700000000000 + int64(i)*1000000) / 1000000000 * 1000000000, hosts[i&3]}
+		v := want[k]
+		v.count++
+		if i%10 != 0 {
+			v.n++
+			v.sum += 42 + float64(i%8)*.25
+		}
+		want[k] = v
+	}
+	if len(want) != len(rows) {
+		return fmt.Errorf("group count %d, want %d", len(rows), len(want))
+	}
+	for _, v := range rows {
+		r, _ := v.(map[string]any)
+		ts, tok := s7ToInt64(r["bucket"])
+		host, hok := r["host"].(string)
+		k := key{ts, host}
+		t, yes := want[k]
+		cnt, co := s7ToInt64(r["cnt"])
+		sum, so := s8ToFloat(r["s"])
+		avg, ao := s8ToFloat(r["a"])
+		if !tok || !hok || !co || !so || !ao || !yes || cnt != int64(t.count) || math.Abs(sum-t.sum) > 1e-6 || math.Abs(avg-t.sum/float64(t.n)) > 1e-6 {
+			return fmt.Errorf("wrong/duplicate bucket aggregate %+v (%v)", k, r)
+		}
+		delete(want, k)
+	}
+	return nil
 }
