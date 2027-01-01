@@ -18,8 +18,8 @@ func suite42FsSnap() ChallengeSuite {
 		Stage:           5,
 		HostTier:        "L1",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-06", "DP-11", "DP-13"},
-		Reuses:          []int{1, 5, 6, 11, 12, 21, 23, 41},
+		DesignPressures: []string{"DP-06", "DP-11"},
+		Reuses:          []int{5, 11, 12, 23, 41},
 		Cases:           buildCases42FsSnap,
 	}
 }

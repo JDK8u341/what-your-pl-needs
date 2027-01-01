@@ -16,8 +16,8 @@ func s75MiniSQL() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1+L3",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-01", "DP-02", "DP-12"},
-		Reuses:          []int{6, 8, 11, 12, 71},
+		DesignPressures: []string{"DP-01", "DP-03", "DP-04", "DP-12", "DP-15"},
+		Reuses:          []int{5, 6, 8, 11, 19, 34, 71},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

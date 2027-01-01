@@ -19,7 +19,7 @@ func suite44Minish() ChallengeSuite {
 		HostTier:        "L3",
 		HarnessMode:     "fs-sandbox+cli-stdio",
 		DesignPressures: []string{"DP-07", "DP-08"},
-		Reuses:          []int{1, 3, 5, 6, 12, 31, 43},
+		Reuses:          []int{3, 7, 31, 41, 43},
 		Cases:           buildCases44Minish,
 	}
 }

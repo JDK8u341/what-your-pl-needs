@@ -18,8 +18,8 @@ func suite43Minibuild() ChallengeSuite {
 		Stage:           5,
 		HostTier:        "L3",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-07", "DP-13", "DP-15"},
-		Reuses:          []int{3, 5, 6, 11, 12, 13, 19, 21, 23, 31, 38, 41, 42},
+		DesignPressures: []string{"DP-04", "DP-07", "DP-13", "DP-15"},
+		Reuses:          []int{3, 12, 13, 19, 23, 31, 38, 41, 42},
 		Cases:           buildCases43Minibuild,
 	}
 }

@@ -18,8 +18,8 @@ func s71BPTreeStore() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1+L3",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-04", "DP-08", "DP-11", "DP-12"},
-		Reuses:          []int{6, 11, 12, 16, 47},
+		DesignPressures: []string{"DP-05", "DP-07", "DP-11", "DP-12"},
+		Reuses:          []int{12, 22, 24, 47},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

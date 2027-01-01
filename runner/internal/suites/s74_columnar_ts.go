@@ -19,8 +19,8 @@ func s74ColumnarTS() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-01", "DP-05", "DP-12"},
-		Reuses:          []int{6, 8, 11, 22, 26},
+		DesignPressures: []string{"DP-05", "DP-06", "DP-12", "DP-14"},
+		Reuses:          []int{8, 9, 11, 22, 24, 26},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

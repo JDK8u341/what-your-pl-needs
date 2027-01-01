@@ -22,8 +22,8 @@ func s76MVCCAries() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1+L3+L4+L5",
 		HarnessMode:     "net-protocol",
-		DesignPressures: []string{"DP-04", "DP-09", "DP-10", "DP-11"},
-		Reuses:          []int{6, 11, 22, 47, 54, 71, 75},
+		DesignPressures: []string{"DP-09", "DP-11"},
+		Reuses:          []int{22, 47, 54, 71, 75},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{
