@@ -1,9 +1,9 @@
 package suites
 
 import (
+	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"strings"
 	"time"
 )
 
@@ -107,8 +107,8 @@ func s91WasiHelloWasm() []byte {
 		0x02, 0x7f, // block i32
 		0x41, 0x07, // i32.const 7
 		0x0c, 0x00, // br 0
-		0x00,       // unreachable (stack polymorphic!)
-		0x6a,       // i32.add on unreachable stack (must pass validator!)
+		0x00, // unreachable (stack polymorphic!)
+		0x6a, // i32.add on unreachable stack (must pass validator!)
 		0x0b,
 		0x0b,
 	}
@@ -157,11 +157,11 @@ func s91IndirectAndTrapWasm() []byte {
 	// Elem: table 0 offset 0 -> [func 0]
 	m = append(m, s91Section(9, []byte{1, 0x00, 0x41, 0x00, 0x0b, 1, 0x00})...)
 	// Code:
-	b0 := []byte{0x00, 0x20, 0x00, 0x41, 0x05, 0x6a, 0x0b} // local.get 0; i32.const 5; i32.add
-	b1 := []byte{0x00, 0x41, 0x25, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b} // call_indirect type 0 idx 0 -> 37+5=42
-	b2 := []byte{0x00, 0x41, 0x01, 0x41, 0x00, 0x6d, 0x0b}             // 1 / 0 (trap!)
-	b3 := []byte{0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b} // infinite loop
-	b4 := []byte{0x00, 0x10, 0x04, 0x0b}                               // unbounded recursion
+	b0 := []byte{0x00, 0x20, 0x00, 0x41, 0x05, 0x6a, 0x0b}                               // local.get 0; i32.const 5; i32.add
+	b1 := []byte{0x00, 0x41, 0x25, 0x41, 0x00, 0x11, 0x00, 0x00, 0x0b}                   // call_indirect type 0 idx 0 -> 37+5=42
+	b2 := []byte{0x00, 0x41, 0x01, 0x41, 0x00, 0x6d, 0x0b}                               // 1 / 0 (trap!)
+	b3 := []byte{0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b}                   // infinite loop
+	b4 := []byte{0x00, 0x10, 0x04, 0x0b}                                                 // unbounded recursion
 	b5 := []byte{0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x7f, 0xaa, 0x0b} // f64.const NaN; i32.trunc_f64_s (trap!)
 	var code []byte
 	code = append(code, 6)
@@ -173,63 +173,77 @@ func s91IndirectAndTrapWasm() []byte {
 	return m
 }
 
-func s91LoopSumWasm(iters int32) []byte {
-	var m []byte
-	m = append(m, 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00)
-	m = append(m, s91Section(1, []byte{1, 0x60, 0, 1, 0x7f})...)
+func s91OneFunc(name string, param bool, body []byte) []byte {
+	m := []byte{0, 97, 115, 109, 1, 0, 0, 0}
+	typ := []byte{1, 0x60, 0, 1, 0x7f}
+	if param {
+		typ = []byte{1, 0x60, 1, 0x7f, 1, 0x7f}
+	}
+	m = append(m, s91Section(1, typ)...)
 	m = append(m, s91Section(3, []byte{1, 0})...)
-	exp := []byte{1, 4, 'l', 'o', 'o', 'p', 0x00, 0x00}
-	m = append(m, s91Section(7, exp)...)
-	// local 0 = i (starts at iters), local 1 = acc (0)
-	var body []byte
-	body = append(body, 0x01, 0x02, 0x7f) // 2 locals of i32
-	body = append(body, 0x41)
-	body = append(body, s91EncodeS32(iters)...)
-	body = append(body, 0x21, 0x00) // local.set 0
-	body = append(body, 0x03, 0x40) // loop void
-	body = append(body,
-		0x20, 0x00, // local.get 0
-		0x45,       // i32.eqz
-		0x04, 0x40, // if
-		0x05,       // else
-		0x20, 0x01, 0x41, 0x01, 0x6a, 0x21, 0x01, // acc = acc + 1
-		0x20, 0x00, 0x41, 0x01, 0x6b, 0x21, 0x00, // i = i - 1
-		0x0c, 0x01, // br 1 (loop)
-		0x0b, // end if
-		0x0b, // end loop
-		0x20, 0x01,
-		0x0b,
-	)
-	var code []byte
-	code = append(code, 1)
-	code = append(code, s91EncodeU32(uint32(len(body)))...)
+	ex := append([]byte{1, byte(len(name))}, []byte(name)...)
+	ex = append(ex, 0, 0)
+	m = append(m, s91Section(7, ex)...)
+	code := append([]byte{1}, s91EncodeU32(uint32(len(body)))...)
 	code = append(code, body...)
-	m = append(m, s91Section(10, code)...)
-	return m
+	return append(m, s91Section(10, code)...)
 }
 
-func s91MakeStress(iters int32) func(CustomRunContext) CustomRunResult {
+func s91FibWasm(instructions int32) ([]byte, int32) {
+	// Four initial instructions, loop header, 13 instructions/iteration, final
+	// loop end, local.get and function end. Pad the remaining <13 with nop.
+	rounds := (instructions - 8) / 13
+	body := []byte{1, 4, 0x7f, 0x41}
+	body = append(body, s91EncodeS32(rounds)...)
+	body = append(body, 0x21, 0, 0x41, 1, 0x21, 2, 0x03, 0x40,
+		0x20, 1, 0x20, 2, 0x6a, 0x21, 3, 0x20, 2, 0x21, 1, 0x20, 3, 0x21, 2,
+		0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b)
+	for i := int32(0); i < (instructions-8)%13; i++ {
+		body = append(body, 1)
+	}
+	body = append(body, 0x20, 1, 0x0b)
+	var a, b uint32 = 0, 1
+	for i := int32(0); i < rounds; i++ {
+		a, b = b, a+b
+	}
+	return s91OneFunc("fib", false, body), int32(a)
+}
+func s91Result(raw []byte, want int32) bool {
+	// Decode actual return values, not a substring of an error/debug field.
+	var v struct {
+		Results []float64 `json:"results"`
+	}
+	return json.Unmarshal(raw, &v) == nil && len(v.Results) == 1 && v.Results[0] == float64(want)
+}
+func s91MakeStress(instructions int32) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		dir, clean, err := s8MakeDir(ctx, "s91-stress")
-		if err != nil {
-			return CustomRunResult{Message: err.Error()}
+		dir, clean, e := s8MakeDir(ctx, "s91-stress")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
 		defer clean()
-		wasmPath := filepath.Join(dir, "loop.wasm")
-		if err := s8WriteFile(wasmPath, s91LoopSumWasm(iters)); err != nil {
-			return CustomRunResult{Message: err.Error()}
+		code, want := s91FibWasm(instructions)
+		p := filepath.Join(dir, "fib.wasm")
+		if e = s8WriteFile(p, code); e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
-		// Each iteration executes ~12 instructions; budget plenty of fuel cleanly.
-		fuel := fmt.Sprintf("%d", int64(iters)*20+1000)
-		out := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "run", "--func", "loop", "--fuel", fuel, wasmPath)
-		if out.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("wasm loop exit=%d", out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
+		o := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "run", "--func", "fib", "--fuel", fmt.Sprint(instructions+10), p)
+		if o.ExitCode != 0 || !s91Result(o.Stdout, want) {
+			return s8Fail(fmt.Sprintf("fib expected %d, exit %d: %s %s", want, o.ExitCode, o.Stdout, o.Stderr), 1, o.PeakRSSBytes, o.Duration, o)
 		}
-		want := fmt.Sprintf("%d", iters)
-		if !strings.Contains(string(out.Stdout), want) {
-			return s8Fail(fmt.Sprintf("expected %s in stdout, got %q", want, string(out.Stdout)), 1, out.PeakRSSBytes, out.Duration, out)
+		// depth(n) = if n == 0 then 0 else 1 + depth(n-1).
+		depth := []byte{0, 0x20, 0, 0x45, 0x04, 0x7f, 0x41, 0, 0x05, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x41, 1, 0x6a, 0x0b, 0x0b}
+		dp := filepath.Join(dir, "depth.wasm")
+		if e = s8WriteFile(dp, s91OneFunc("depth", true, depth)); e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
+		d := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "run", "--func", "depth", "--args", "511", "--max-depth", "1024", dp)
+		peak := s7MaxU64(o.PeakRSSBytes, d.PeakRSSBytes)
+		dur := o.Duration + d.Duration
+		if d.ExitCode != 0 || !s91Result(d.Stdout, 511) {
+			return s8Fail(fmt.Sprintf("512-frame recursion: exit %d: %s", d.ExitCode, d.Stdout), 2, peak, dur, d)
+		}
+		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 	}
 }
 
@@ -260,10 +274,15 @@ func s91Cases() []TestCase {
 				if rOut.ExitCode != 0 || string(rOut.Stdout) != "hello wasm\n" {
 					return s8Fail(fmt.Sprintf("wasi run exit=%d stdout=%q", rOut.ExitCode, string(rOut.Stdout)), 2, peak, dur, rOut)
 				}
-				pOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--wasi", "--func", "poly", wasmPath)
+				// A pure function result is JSON, unlike --wasi, whose stdout is the program's bytes.
+				poly := filepath.Join(dir, "poly.wasm")
+				if e := s8WriteFile(poly, s91OneFunc("poly", false, []byte{0, 0x41, 7, 0x0f, 0x7c, 0x1a, 0x41, 0, 0x0b})); e != nil {
+					return CustomRunResult{Message: e.Error()}
+				}
+				pOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "poly", poly)
 				peak = s7MaxU64(peak, pOut.PeakRSSBytes)
 				dur += pOut.Duration
-				if pOut.ExitCode != 0 || !strings.Contains(string(pOut.Stdout), "7") {
+				if pOut.ExitCode != 0 || !s91Result(pOut.Stdout, 7) {
 					return s8Fail(fmt.Sprintf("poly func exit=%d stdout=%q", pOut.ExitCode, string(pOut.Stdout)), 3, peak, dur, pOut)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 3, Message: "ok"}
@@ -285,7 +304,7 @@ func s91Cases() []TestCase {
 					return CustomRunResult{Message: err.Error()}
 				}
 				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "call_ind", wasmPath)
-				if o1.ExitCode != 0 || !strings.Contains(string(o1.Stdout), "42") {
+				if o1.ExitCode != 0 || !s91Result(o1.Stdout, 42) {
 					return s8Fail(fmt.Sprintf("call_ind expected 42, got exit=%d out=%q", o1.ExitCode, string(o1.Stdout)), 1, o1.PeakRSSBytes, o1.Duration, o1)
 				}
 				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "div0", wasmPath)
@@ -337,9 +356,9 @@ func s91Cases() []TestCase {
 			},
 		},
 		{
-			Name:        "stress_wasm_10m_instructions",
+			Name:        "stress_wasm_loop_1m_and_deep_calls",
 			Category:    CategoryStress,
-			Description: "Execute 10,000,000 loop iterations with bounded stacks and linear scaling vs 1,000,000",
+			Description: "Execute 100,000 vs 1,000,000 dynamic Fibonacci instructions and 512 valid recursive calls",
 			Timeout:     45 * time.Second,
 			CustomRun:   s91MakeStress(1_000_000),
 			Stress: &StressSpec{
