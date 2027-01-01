@@ -161,7 +161,7 @@ FUNCTION crawl_run(cfg):
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
 | `stress_400_page_cyclic_crawl` | Local 3-vhost mock serving `N = 40` vs `10N = 400` cyclic interconnected pages (`--max-concurrency 8 --max-queue 16`, `Crawl-delay: 0` / `20ms`) | Exact sorted graph match, `peak_concurrent <= 8`, `0` `/robots.txt` violations, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `45s` | `DP-07`, `DP-09`, `DP-13` |
-| `stress_low_fd_and_resume` | 200-page crawl with `max-concurrency 16` + mid-crawl `SIGTERM` + `--resume`, verifying zero leaked connections/FDs | Clean exit `0`, zero re-fetched completed pages, `PeakRSS <= M_base + 48 MiB`, timeout `30s` | `DP-07`, `DP-09` |
+| `stress_low_fd_and_resume` | 200-page crawl with `max-concurrency 16` + mid-crawl `SIGTERM` + `--resume`, under 64-FD process limit on POSIX (Windows checks clean completion and duplicate-fetch oracle without POSIX RLIMIT) | Clean exit `0`, zero re-fetched completed pages, `PeakRSS <= M_base + 48 MiB`, timeout `30s` | `DP-07`, `DP-09` |
 
 ---
 

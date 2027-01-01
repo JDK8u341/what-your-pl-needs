@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"sync"
@@ -496,7 +497,7 @@ func s61RunGraphPressure(ctx CustomRunContext, pages, maxConc, maxQueue, links i
 
 func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
 	start := time.Now()
-	const pages = 200
+	const pages = 199 // plus the seed page = exactly 200 pages
 	var mu sync.Mutex
 	fetchCounts := make(map[string]int, pages+1)
 	reachedGate := make(chan struct{})
@@ -540,8 +541,14 @@ func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
 	defer os.RemoveAll(stateDir)
 	seed := fmt.Sprintf("http://%s/", addr)
 
+	lowFD := func(argv []string) []string {
+		if runtime.GOOS != "windows" {
+			return append([]string{"/bin/sh", "-c", `ulimit -n 64 || exit 125; exec "$@"`, "wypn-low-fd"}, argv...)
+		}
+		return argv
+	}
 	proc, err := ctx.StartManaged(ManagedProcSpec{
-		Argv:    append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "16", "--max-queue", "32", "--state-dir", stateDir, "--graceful-eof"),
+		Argv:    lowFD(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "16", "--max-queue", "32", "--state-dir", stateDir, "--graceful-eof")),
 		WorkDir: ctx.WorkDir,
 		Env:     ctx.Env,
 	})
@@ -556,11 +563,14 @@ func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
 	}
 	out1 := s7StopGracefully(proc, 4*time.Second)
 	peak := out1.PeakRSSBytes
-	if out1.ExitCode != 0 {
-		return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: 1, Message: fmt.Sprintf("mid-crawl stop exit=%d stderr=%s", out1.ExitCode, string(out1.Stderr))}
+	mu.Lock()
+	beforeResume := len(fetchCounts)
+	mu.Unlock()
+	if out1.ExitCode != 0 || out1.TimedOut || beforeResume >= pages+1 {
+		return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: 1, Message: fmt.Sprintf("mid-crawl stop exit=%d fetched=%d of %d stderr=%s", out1.ExitCode, beforeResume, pages+1, string(out1.Stderr))}
 	}
 
-	out2 := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "16", "--max-queue", "32", "--state-dir", stateDir, "--resume"), ctx.WorkDir, ctx.Env, nil, s7CtxRemaining(ctx, 20*time.Second))
+	out2 := ctx.RunProcess(lowFD(append(append([]string{}, ctx.BaseCmd...), "crawl", "--seed", seed, "--max-concurrency", "16", "--max-queue", "32", "--state-dir", stateDir, "--resume")), ctx.WorkDir, ctx.Env, nil, s7CtxRemaining(ctx, 20*time.Second))
 	if out2.PeakRSSBytes > peak {
 		peak = out2.PeakRSSBytes
 	}
@@ -572,6 +582,10 @@ func s61RunStressLowFDAndResume(ctx CustomRunContext) CustomRunResult {
 		return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: 2, Message: fmt.Sprintf("resume fetched=%d want=%d err=%v", g.FetchedCount, pages+1, err)}
 	}
 	mu.Lock()
+	if len(fetchCounts) != pages+1 {
+		mu.Unlock()
+		return CustomRunResult{PeakRSSBytes: peak, InvocationCount: 2, Message: "incorrect number of mock-server fetches"}
+	}
 	for p, cnt := range fetchCounts {
 		if cnt > 1 {
 			mu.Unlock()

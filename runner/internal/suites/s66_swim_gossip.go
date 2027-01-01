@@ -97,9 +97,6 @@ func s66WaitConverged(cl *s7Cluster, nodes []string, expected map[int64]bool, ti
 	for time.Now().Before(deadline) {
 		allOK := true
 		for _, n := range nodes {
-			_, _ = cl.SendClientRPC("c1", n, map[string]any{"type": "swim_tick"}, 2*time.Second)
-		}
-		for _, n := range nodes {
 			got, err := s66ReadSet(cl, n)
 			if err != nil || len(got) != len(expected) {
 				allOK = false
@@ -137,6 +134,16 @@ func s66RunSmokeBroadcast(ctx CustomRunContext) CustomRunResult {
 	}
 
 	nodes := []string{"n0", "n1", "n2", "n3", "n4"}
+	topology := map[string]any{}
+	for i, n := range nodes {
+		topology[n] = []string{nodes[(i+1)%len(nodes)], nodes[(i+len(nodes)-1)%len(nodes)]}
+	}
+	for _, n := range nodes {
+		rep, e := cl.SendClientRPC("c1", n, map[string]any{"type": "topology", "topology": topology}, 2*time.Second)
+		if e != nil || rep.Body["type"] != "topology_ok" {
+			return CustomRunResult{Message: fmt.Sprintf("topology %s: %v %v", n, rep.Body, e)}
+		}
+	}
 	exp := make(map[int64]bool, 20)
 	for i := 0; i < 20; i++ {
 		val := int64(100 + i)
@@ -215,17 +222,14 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	// Block direct link n0 <-> n2; n1, n3, n4 can mediate ping_req!
 	cl.SetAsymmetricDrop("n0", "n2", 1.0)
 	cl.SetAsymmetricDrop("n2", "n0", 1.0)
-	for i := 0; i < 6; i++ {
-		_, _ = cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_tick"}, 2*time.Second)
-		time.Sleep(100 * time.Millisecond)
-	}
+	time.Sleep(900 * time.Millisecond)
 	m0, err := cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_members"}, 3*time.Second)
 	if err != nil {
 		return CustomRunResult{Passed: false, Message: err.Error()}
 	}
 	members0, _ := m0.Body["members"].(map[string]any)
 	n2Info, _ := members0["n2"].(map[string]any)
-	if fmt.Sprint(n2Info["state"]) == "dead" {
+	if fmt.Sprint(n2Info["state"]) != "alive" {
 		st := cl.Stats()
 		return CustomRunResult{Passed: false, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("n2 falsely marked dead despite indirect path: %v", n2Info)}
 	}
@@ -238,7 +242,6 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 		"seq":     int64(999),
 		"updates": []map[string]any{{"node": "n2", "state": "suspect", "inc": int64(0)}},
 	}, 2*time.Second)
-	_, _ = cl.SendClientRPC("c1", "n2", map[string]any{"type": "swim_tick"}, 2*time.Second)
 	m2, _ := cl.SendClientRPC("c1", "n2", map[string]any{"type": "swim_members"}, 3*time.Second)
 	members2, _ := m2.Body["members"].(map[string]any)
 	selfN2, _ := members2["n2"].(map[string]any)
@@ -249,18 +252,25 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	}
 
 	// Now SIGKILL n4 and tick n0..n3 until n0 marks n4 dead
-	_ = cl.KillNode("n4")
+	if _, e := cl.CrashNode("n4"); e != nil {
+		return CustomRunResult{Message: e.Error()}
+	}
 	deadObserved := false
+	suspectObserved := false
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, id := range []string{"n0", "n1", "n2", "n3"} {
-			_, _ = cl.SendClientRPC("c1", id, map[string]any{"type": "swim_tick"}, 2*time.Second)
-		}
 		mr, err := cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_members"}, 2*time.Second)
 		if err == nil {
 			ms, _ := mr.Body["members"].(map[string]any)
-			if e4, ok := ms["n4"].(map[string]any); ok && fmt.Sprint(e4["state"]) == "dead" {
-				deadObserved = true
+			if e4, ok := ms["n4"].(map[string]any); ok {
+				switch e4["state"] {
+				case "suspect":
+					suspectObserved = true
+				case "dead":
+					deadObserved = true
+				}
+			}
+			if deadObserved {
 				break
 			}
 		}
@@ -268,8 +278,8 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	}
 	_ = cl.Close()
 	st := cl.Stats()
-	if !deadObserved {
-		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "n4 not detected dead after kill"}
+	if !deadObserved || !suspectObserved {
+		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("n4 post-kill transitions suspect=%v dead=%v", suspectObserved, deadObserved)}
 	}
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "SWIM indirect ping_req, incarnation self-refutation, and kill->dead verified"}
 }
