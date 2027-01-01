@@ -483,7 +483,8 @@ func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 		}
 		want := sha256.Sum256(data)
 		var peerAddrs []string
-		trURL, stopTr, err := s60StartTracker(ctx.Ctx, func() []string { return peerAddrs })
+		var peersMu sync.Mutex
+		trURL, stopTr, err := s60StartTracker(ctx.Ctx, func() []string { peersMu.Lock(); defer peersMu.Unlock(); return append([]string(nil), peerAddrs...) })
 		if err != nil {
 			return CustomRunResult{Message: err.Error()}
 		}
@@ -502,6 +503,8 @@ func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 		badReady, dropReady := make(chan struct{}), make(chan struct{})
 		var badOnce, dropOnce sync.Once
 		var poisonBytes, cutBytes atomic.Int64
+		var poisoned [32 * 1024]bool
+		var poisonMu sync.Mutex
 		// Listen and register addresses before starting the SUT.
 		for peer := 0; peer < 4; peer++ {
 			ln, e := net.Listen("tcp", "127.0.0.1:0")
@@ -509,7 +512,9 @@ func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 				return CustomRunResult{Message: e.Error()}
 			}
 			defer ln.Close()
+			peersMu.Lock()
 			peerAddrs = append(peerAddrs, ln.Addr().String())
+			peersMu.Unlock()
 			go func(ln net.Listener, mode int) {
 				for {
 					c, e := ln.Accept()
@@ -650,8 +655,19 @@ func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 								if send(7, p) != nil {
 									return
 								}
-								if mode == 0 && poisonBytes.Add(int64(n)) >= 32*1024 {
-									badOnce.Do(func() { close(badReady) })
+								if mode == 0 {
+									poisonMu.Lock()
+									var fresh int64
+									for j := begin; j < begin+n; j++ {
+										if !poisoned[j] {
+											poisoned[j] = true
+											fresh++
+										}
+									}
+									poisonMu.Unlock()
+									if poisonBytes.Add(fresh) >= 32*1024 {
+										badOnce.Do(func() { close(badReady) })
+									}
 								}
 							}
 						}
@@ -664,12 +680,12 @@ func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 		res := CustomRunResult{Duration: time.Since(start), PeakRSSBytes: dl.PeakRSSBytes, InvocationCount: 1}
 		disk, e := os.ReadFile(outFile)
 		var dj s60DownloadJSON
-		if e != nil || sha256.Sum256(disk) != want || dl.StartErr != nil || dl.ExitCode != 0 || json.Unmarshal(dl.Stdout, &dj) != nil || !dj.OK || dj.Bytes != int64(fileBytes) || dj.SHA256 != hex.EncodeToString(want[:]) || poisonBytes.Load() < 32*1024 || cutBytes.Load() == 0 {
+		if e != nil || sha256.Sum256(disk) != want || dl.StartErr != nil || dl.ExitCode != 0 || json.Unmarshal(dl.Stdout, &dj) != nil || !dj.OK || dj.Bytes != int64(fileBytes) || dj.SHA256 != hex.EncodeToString(want[:]) || dj.BannedPeers < 1 || poisonBytes.Load() < 32*1024 || cutBytes.Load() == 0 {
 			res.Message = fmt.Sprintf("swarm failed: poison=%d cut=%d exit=%d disk=%v out=%s stderr=%s", poisonBytes.Load(), cutBytes.Load(), dl.ExitCode, e, dl.Stdout, dl.Stderr)
 			return res
 		}
 		res.Passed = true
-		res.Message = fmt.Sprintf("%d bytes exact on disk, corrupt piece sent=%d bytes, real mid-piece disconnect=%d payload bytes", fileBytes, poisonBytes.Load(), cutBytes.Load())
+		res.Message = fmt.Sprintf("%d bytes exact on disk, corrupt piece sent=%d bytes, real mid-piece disconnect=%d payload bytes; banned=%d", fileBytes, poisonBytes.Load(), cutBytes.Load(), dj.BannedPeers)
 		return res
 	}
 }
