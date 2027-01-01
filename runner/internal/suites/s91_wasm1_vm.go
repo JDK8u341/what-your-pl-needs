@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -265,7 +266,7 @@ func s91Cases() []TestCase {
 					return CustomRunResult{Message: err.Error()}
 				}
 				vOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "validate", wasmPath)
-				if vOut.ExitCode != 0 {
+				if vOut.ExitCode != 0 || string(vOut.Stdout) != "valid\n" {
 					return s8Fail(fmt.Sprintf("validate failed exit=%d", vOut.ExitCode), 1, vOut.PeakRSSBytes, vOut.Duration, vOut)
 				}
 				rOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--wasi", wasmPath)
@@ -312,7 +313,7 @@ func s91Cases() []TestCase {
 					return s8Fail(fmt.Sprintf("div0 expected exit 1, got %d", o2.ExitCode), 2, s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes), o1.Duration+o2.Duration, o2)
 				}
 				o3 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "rec", "--max-depth", "128", wasmPath)
-				if o3.ExitCode != 1 {
+				if o3.ExitCode != 1 || !strings.Contains(strings.ToLower(string(o3.Stderr)), "call stack exhausted") {
 					return s8Fail(fmt.Sprintf("call-stack exhaustion expected exit 1, got %d", o3.ExitCode), 3, s7MaxU64(s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes), o3.PeakRSSBytes), o1.Duration+o2.Duration+o3.Duration, o3)
 				}
 				o4 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "ftrap", wasmPath)
@@ -346,14 +347,18 @@ func s91Cases() []TestCase {
 
 				trapPath := filepath.Join(dir, "inf.wasm")
 				_ = s8WriteFile(trapPath, s91IndirectAndTrapWasm())
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "inf", "--fuel", "1000", trapPath)
+				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "--func", "inf", "--fuel", "10000", trapPath)
 				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
 				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 1 {
+				if o2.ExitCode != 1 || !strings.Contains(strings.ToLower(string(o2.Stderr)), "fuel exhausted") {
 					return s8Fail(fmt.Sprintf("fuel exhaustion expected exit 1, got %d", o2.ExitCode), 2, peak, dur, o2)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 			},
+		},
+		{
+			Name: "wasm_spec_polymorphic_and_ieee754", Category: CategoryConformance,
+			Description: "Run generated wast2json-compatible MVP assertions and verify failures for deliberately false assertions", Timeout: 15 * time.Second, CustomRun: s91RunWastSuite,
 		},
 		{
 			Name:        "stress_wasm_loop_1m_and_deep_calls",
