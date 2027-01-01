@@ -304,10 +304,44 @@ func s90MakeStress(allocCount int) func(CustomRunContext) CustomRunResult {
 		if err != nil {
 			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
-		leaks, _ := s9ToInt64(m["active_allocs"])
-		if leaks != 0 {
+		leaks, ok := s9ToInt64(m["active_allocs"])
+		if !ok || leaks != 0 {
 			return s9Fail(fmt.Sprintf("FFI leak audit failed: active_allocs=%d", leaks), 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		if err := s90StressResults(m, allocCount); err != nil {
+			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}
+}
+
+func s90StressResults(m map[string]any, alloc int) error {
+	results, _ := m["results"].([]any)
+	if len(results) != 2 {
+		return fmt.Errorf("expected allocation and sort results")
+	}
+	a, _ := results[0].(map[string]any)
+	checked, ok := s9ToInt64(a["verified"])
+	if !ok || checked != int64(alloc) {
+		return fmt.Errorf("allocation verification count: want %d", alloc)
+	}
+	r, _ := results[1].(map[string]any)
+	items, _ := r["items"].([]any)
+	if len(items) != 1000 {
+		return fmt.Errorf("expected 1000 sorted records, got %d", len(items))
+	}
+	var seen [1000]bool
+	prevK, prevF := int64(-1), int64(0)
+	for _, entry := range items {
+		v, _ := entry.(map[string]any)
+		k, ko := s9ToInt64(v["key"])
+		f, fo := s9ToInt64(v["flags"])
+		w, wo := s9ToFloat(v["weight"])
+		if !ko || !fo || !wo || f < 0 || f >= 1000 || seen[f] || w != 1 || k != (1000-f)%127 || k < prevK || (k == prevK && f >= prevF) {
+			return fmt.Errorf("invalid or unsorted item key=%d flags=%d weight=%g", k, f, w)
+		}
+		seen[f] = true
+		prevK, prevF = k, f
+	}
+	return nil
 }

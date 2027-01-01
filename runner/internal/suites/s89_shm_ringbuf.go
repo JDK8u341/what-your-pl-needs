@@ -1,6 +1,7 @@
 package suites
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,11 +117,16 @@ func s89RunSmoke(ctx CustomRunContext) CustomRunResult {
 		}
 		pb, _ := os.ReadFile(pSha)
 		cb, _ := os.ReadFile(cSha)
-		if strings.TrimSpace(string(pb)) != strings.TrimSpace(string(cb)) || len(strings.TrimSpace(string(pb))) != 64 {
+		digest := strings.TrimSpace(string(pb))
+		_, xerr := hex.DecodeString(digest)
+		if digest != strings.TrimSpace(string(cb)) || len(digest) != 64 || strings.ToLower(digest) != digest || xerr != nil {
 			return CustomRunResult{Message: fmt.Sprintf("%s SHA mismatch: prod=%q cons=%q", mode, string(pb), string(cb)), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
 		}
 		st, err := os.Stat(ringFile)
-		if err != nil || st.Size() != 1048576 {
+		if err != nil {
+			return CustomRunResult{Message: fmt.Sprintf("missing ring: %v", err), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
+		}
+		if st.Size() != 1048576 {
 			return CustomRunResult{Message: fmt.Sprintf("%s ring size=%d want 1048576", mode, st.Size()), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
 		}
 	}
@@ -216,7 +222,10 @@ func s89RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	if o3.ExitCode != 0 {
 		return s9Fail("produce crc failed", 3, peak, time.Since(start), o3)
 	}
-	raw, _ := os.ReadFile(ringCRC)
+	raw, err := os.ReadFile(ringCRC)
+	if err != nil || len(raw) <= 74 {
+		return s9Fail("missing or short test ring", 3, peak, time.Since(start), o3)
+	}
 	raw[64+10] ^= 0xFF
 	_ = os.WriteFile(ringCRC, raw, 0o644)
 	o4 := s9RunCLI(ctx, dir, nil, 5*time.Second, "--ring-file", ringCRC, "--mode", "consume", "--sync-mode", "mmap-atomic", "--count", "1", "--peer-timeout-ms", "300")
@@ -265,11 +274,16 @@ func s89MakeStress(count int) func(CustomRunContext) CustomRunResult {
 		}
 		pb, _ := os.ReadFile(pSha)
 		cb, _ := os.ReadFile(cSha)
-		if strings.TrimSpace(string(pb)) != strings.TrimSpace(string(cb)) || len(strings.TrimSpace(string(pb))) != 64 {
+		digest := strings.TrimSpace(string(pb))
+		_, xerr := hex.DecodeString(digest)
+		if digest != strings.TrimSpace(string(cb)) || len(digest) != 64 || strings.ToLower(digest) != digest || xerr != nil {
 			return CustomRunResult{Message: "stress SHA mismatch", PeakRSSBytes: peak, Duration: dur, InvocationCount: 2}
 		}
 		st, err := os.Stat(ringFile)
-		if err != nil || st.Size() != 1048576 {
+		if err != nil {
+			return CustomRunResult{Message: err.Error(), PeakRSSBytes: peak, Duration: dur, InvocationCount: 2}
+		}
+		if st.Size() != 1048576 {
 			return CustomRunResult{Message: fmt.Sprintf("ring size changed to %d", st.Size()), PeakRSSBytes: peak, Duration: dur, InvocationCount: 2}
 		}
 		if cnt := s8CountDirFiles(dir); cnt != 3 {

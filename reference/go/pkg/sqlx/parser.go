@@ -64,7 +64,10 @@ func (e *DiagError) Error() string {
 	return "sqlx:<sql>:" + coreio.FormatIntDecimal(int64(coord.Line)) + ":" + coreio.FormatIntDecimal(int64(coord.CharCol)) + ": " + e.Message
 }
 
-func lexSQL(src string) ([]token, error) {
+// Scan the full SQL source, but keep only one statement's tokens alive.
+// Semicolons in literals and comments are consumed by the lexer, not split
+// by string operations. Offsets remain relative to the original source.
+func lexSQLStatements(src string, emit func([]token) error) error {
 	var toks []token
 	i := 0
 	n := len(src)
@@ -94,7 +97,7 @@ func lexSQL(src string) ([]token, error) {
 				i++
 			}
 			if !closed {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unterminated block comment"}
+				return &DiagError{Src: src, Offset: start, Message: "unterminated block comment"}
 			}
 			continue
 		}
@@ -104,7 +107,11 @@ func lexSQL(src string) ([]token, error) {
 			toks = append(toks, token{kind: tkComma, lexeme: ",", offset: start})
 			i++
 		case ';':
-			toks = append(toks, token{kind: tkSemi, lexeme: ";", offset: start})
+			if err := emit(append(toks, token{kind: tkEOF, offset: start})); err != nil {
+				return err
+			}
+			clear(toks)
+			toks = toks[:0]
 			i++
 		case '.':
 			toks = append(toks, token{kind: tkDot, lexeme: ".", offset: start})
@@ -138,7 +145,7 @@ func lexSQL(src string) ([]token, error) {
 				toks = append(toks, token{kind: tkNeq, lexeme: "!=", offset: start})
 				i += 2
 			} else {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unexpected '!'"}
+				return &DiagError{Src: src, Offset: start, Message: "unexpected '!'"}
 			}
 		case '<':
 			if i+1 < n && src[i+1] == '=' {
@@ -164,7 +171,7 @@ func lexSQL(src string) ([]token, error) {
 				toks = append(toks, token{kind: tkConcat, lexeme: "||", offset: start})
 				i += 2
 			} else {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unexpected '|'"}
+				return &DiagError{Src: src, Offset: start, Message: "unexpected '|'"}
 			}
 		case '\'':
 			i++
@@ -185,7 +192,7 @@ func lexSQL(src string) ([]token, error) {
 				i++
 			}
 			if !closed {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unterminated string literal"}
+				return &DiagError{Src: src, Offset: start, Message: "unterminated string literal"}
 			}
 			toks = append(toks, token{kind: tkString, lexeme: sb.String(), offset: start})
 		case '"':
@@ -202,7 +209,7 @@ func lexSQL(src string) ([]token, error) {
 				i++
 			}
 			if !closed {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unterminated quoted identifier"}
+				return &DiagError{Src: src, Offset: start, Message: "unterminated quoted identifier"}
 			}
 			id := sb.String()
 			toks = append(toks, token{kind: tkIdent, lexeme: id, upper: strings.ToUpper(id), offset: start})
@@ -223,7 +230,7 @@ func lexSQL(src string) ([]token, error) {
 						i++
 					}
 					if i >= n || src[i] < '0' || src[i] > '9' {
-						return nil, &DiagError{Src: src, Offset: start, Message: "invalid exponent in number"}
+						return &DiagError{Src: src, Offset: start, Message: "invalid exponent in number"}
 					}
 					for i < n && src[i] >= '0' && src[i] <= '9' {
 						i++
@@ -237,12 +244,12 @@ func lexSQL(src string) ([]token, error) {
 				id := src[start:i]
 				toks = append(toks, token{kind: tkIdent, lexeme: id, upper: strings.ToUpper(id), offset: start})
 			} else {
-				return nil, &DiagError{Src: src, Offset: start, Message: "unexpected character: " + string(c)}
+				return &DiagError{Src: src, Offset: start, Message: "unexpected character: " + string(c)}
 			}
 		}
 	}
 	toks = append(toks, token{kind: tkEOF, offset: n})
-	return toks, nil
+	return emit(toks)
 }
 
 func isIdentStart(c byte) bool {
@@ -262,27 +269,24 @@ type Parser struct {
 
 // ParseAll parses one or more SQL statements separated by ';'.
 func ParseAll(src string) ([]Stmt, error) {
-	toks, err := lexSQL(src)
-	if err != nil {
-		return nil, err
-	}
-	p := &Parser{src: src, toks: toks}
 	var stmts []Stmt
-	for p.peek().kind != tkEOF {
-		if p.peek().kind == tkSemi {
-			p.next()
-			continue
+	err := lexSQLStatements(src, func(toks []token) error {
+		p := &Parser{src: src, toks: toks}
+		if p.peek().kind == tkEOF {
+			return nil
 		}
 		st, err := p.parseStmt()
 		if err != nil {
-			return nil, err
+			return err
+		}
+		if p.peek().kind != tkEOF {
+			return p.errAt(p.peek(), "expected ';' or EOF after statement")
 		}
 		stmts = append(stmts, st)
-		if p.peek().kind == tkSemi {
-			p.next()
-		} else if p.peek().kind != tkEOF {
-			return nil, p.errAt(p.peek(), "expected ';' or EOF after statement")
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return stmts, nil
 }

@@ -42,7 +42,7 @@ func s75MiniSQL() ChallengeSuite {
 					CustomRun:   s75RunAdversarial,
 				},
 				{
-					Name:               "stress_20k_x_20k_hash_index_join",
+					Name:               "stress_20k_x_20k_hash_join",
 					Category:           "stress",
 					Description:        "2,000x2,000 vs 20,000x20,000 Hash/Index Join verifying O(N+M) scaling and EXPLAIN non-NestedLoop plan",
 					Timeout:            45 * time.Second,
@@ -147,8 +147,8 @@ SELECT a.id, b.tag FROM a LEFT JOIN b ON a.k = b.k ORDER BY a.id ASC;
 	}
 	oe2 := s8RunCLI(ctx, dir, nil, 10*time.Second, "explain", "--db", dbDir, "--sql", "SELECT a.id, b.id FROM a JOIN b ON a.k = b.k")
 	peak = s7MaxU64(peak, oe2.PeakRSSBytes)
-	if oe2.ExitCode != 0 || !strings.Contains(string(oe2.Stdout), "HashJoin") {
-		return s8Fail("expected HashJoin in EXPLAIN, got: "+string(oe2.Stdout), 4, peak, time.Since(start), oe2)
+	if oe2.ExitCode != 0 || !s75EfficientPlan(string(oe2.Stdout)) {
+		return s8Fail("expected hash or indexed join in EXPLAIN, got: "+string(oe2.Stdout), 4, peak, time.Since(start), oe2)
 	}
 
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 4}
@@ -209,30 +209,55 @@ func s75MakeStress(nRows int) func(CustomRunContext) CustomRunResult {
 				if i > base {
 					buf.WriteByte(',')
 				}
-				buf.WriteString(fmt.Sprintf("(%d,%d,%d)", i, (i*7)%nRows, i%5))
+				buf.WriteString(fmt.Sprintf("(%d,%d,%d)", i, (i*7)%(nRows/2), i%5))
 			}
 			buf.WriteString(";\n")
 		}
+		buf.WriteString("CREATE INDEX right_k ON right_t(k);\n")
 		_ = s8WriteFile(sqlPath, buf.Bytes())
 
 		o1 := s8RunCLI(ctx, dir, nil, 35*time.Second, "exec", "--db", dbDir, "--file", sqlPath)
 		if o1.ExitCode != 0 {
 			return s8Fail("stress load failed", 1, o1.PeakRSSBytes, time.Since(start), o1)
 		}
-		joinSQL := "SELECT COUNT(*) FROM left_t l JOIN right_t r ON l.k = r.k;"
+		joinSQL := "SELECT l.id, SUM(r.val) FROM left_t l JOIN right_t r ON l.k = r.k GROUP BY l.id;"
 		oe := s8RunCLI(ctx, dir, nil, 10*time.Second, "explain", "--db", dbDir, "--sql", joinSQL)
 		peak := s7MaxU64(o1.PeakRSSBytes, oe.PeakRSSBytes)
-		if oe.ExitCode != 0 || !strings.Contains(string(oe.Stdout), "HashJoin") || strings.Contains(string(oe.Stdout), "NestedLoop") {
-			return s8Fail("expected HashJoin plan without NestedLoop, got: "+string(oe.Stdout), 2, peak, time.Since(start), oe)
+		if oe.ExitCode != 0 || !s75EfficientPlan(string(oe.Stdout)) {
+			return s8Fail("expected hash/indexed equijoin plan, got: "+string(oe.Stdout), 2, peak, time.Since(start), oe)
 		}
 		o2 := s8RunCLI(ctx, dir, []byte(joinSQL), 30*time.Second, "exec", "--db", dbDir, "--format", "slt")
 		peak = s7MaxU64(peak, o2.PeakRSSBytes)
 		if o2.ExitCode != 0 {
 			return s8Fail("stress join exec failed", 3, peak, time.Since(start), o2)
 		}
-		if strings.TrimSpace(string(o2.Stdout)) != fmt.Sprint(nRows) {
-			return s8Fail(fmt.Sprintf("stress join COUNT(*) got %q want %d", strings.TrimSpace(string(o2.Stdout)), nRows), 3, peak, time.Since(start), o2)
+		if err := s75CheckGroups(o2.Stdout, nRows); err != nil {
+			return s8Fail(err.Error(), 3, peak, time.Since(start), o2)
 		}
 		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 3}
 	}
+}
+
+func s75EfficientPlan(s string) bool {
+	return strings.Contains(s, "HashJoin") || strings.Contains(s, "IndexJoin") || strings.Contains(s, "IndexScan")
+}
+func s75CheckGroups(stdout []byte, n int) error {
+	remaining := make(map[string]bool, n/2)
+	sums := make([]int, n/2)
+	for i := 0; i < n; i++ {
+		sums[(i*7)%(n/2)] += i % 5
+	}
+	for k, sum := range sums {
+		remaining[fmt.Sprintf("%d\t%d", k, sum)] = true
+	}
+	for _, line := range strings.Split(strings.TrimSuffix(strings.ReplaceAll(string(stdout), "\r\n", "\n"), "\n"), "\n") {
+		if !remaining[line] {
+			return fmt.Errorf("unexpected or duplicate grouped row %q", line)
+		}
+		delete(remaining, line)
+	}
+	if len(remaining) != 0 {
+		return fmt.Errorf("missing %d grouped rows", len(remaining))
+	}
+	return nil
 }

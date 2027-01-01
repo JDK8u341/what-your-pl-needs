@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -267,7 +268,8 @@ func s84MakeStress(fftSize int) func(CustomRunContext) CustomRunResult {
 		defer clean()
 
 		wavPath := filepath.Join(dir, "tone.wav")
-		_ = s9WriteFile(wavPath, s84MakePureSineWAV(44100, fftSize, 1000.0))
+		wav := s84MakePureSineWAV(44100, fftSize, 1000)
+		_ = s9WriteFile(wavPath, wav)
 		o := s9RunCLI(ctx, dir, nil, 25*time.Second, "analyze", "--in", wavPath, "--fft-size", fmt.Sprintf("%d", fftSize))
 		if o.ExitCode != 0 {
 			return s9Fail("stress analyze failed", 1, o.PeakRSSBytes, o.Duration, o)
@@ -276,10 +278,61 @@ func s84MakeStress(fftSize int) func(CustomRunContext) CustomRunResult {
 		if err != nil {
 			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
-		relErr, _ := s9ToFloat(m["parseval_rel_err"])
-		if relErr >= 1e-5 {
-			return s9Fail(fmt.Sprintf("Parseval error %g >= 1e-5", relErr), 1, o.PeakRSSBytes, o.Duration, o)
+		if err := s84CheckSpectrum(m, wav, fftSize); err != nil {
+			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}
+}
+
+// For a single tone all five strongest Hann-windowed DFT bins lie near
+// 1000 Hz. Directly evaluate this small neighborhood, independently of FFT.
+func s84CheckSpectrum(m map[string]any, wav []byte, n int) error {
+	r, ok := s9ToFloat(m["parseval_rel_err"])
+	if !ok || r < 0 || r >= 1e-5 {
+		return fmt.Errorf("invalid or missing parseval_rel_err")
+	}
+	mid := int(math.Round(float64(n) * 1000 / 44100))
+	type bp struct {
+		bin int
+		mag float64
+	}
+	var candidates []bp
+	for k := mid - 5; k <= mid+5; k++ {
+		var re, im, e float64
+		for i := 0; i < n; i++ {
+			v := float64(int16(binary.LittleEndian.Uint16(wav[44+2*i:]))) / 32768.
+			e += v * v
+			w := v * (.5 - .5*math.Cos(2*math.Pi*float64(i)/float64(n-1)))
+			a := 2 * math.Pi * float64(k*i) / float64(n)
+			sin, cos := math.Sincos(a)
+			re += w * cos
+			im -= w * sin
+		}
+		if k == mid {
+			for _, name := range []string{"time_energy", "freq_energy"} {
+				x, ok := s9ToFloat(m[name])
+				if !ok || math.Abs(x-e) > 1e-5*e {
+					return fmt.Errorf("%s differs from PCM frame energy", name)
+				}
+			}
+		}
+		candidates = append(candidates, bp{k, math.Hypot(re, im)})
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].mag > candidates[j].mag })
+	peaks, ok := m["peaks"].([]any)
+	if !ok || len(peaks) != 5 {
+		return fmt.Errorf("expected 5 spectral peaks")
+	}
+	for i, g := range peaks {
+		p, _ := g.(map[string]any)
+		bin, bok := s9ToInt64(p["bin"])
+		hz, hok := s9ToFloat(p["freq_hz"])
+		mag, mok := s9ToFloat(p["magnitude"])
+		w := candidates[i]
+		if !bok || !hok || !mok || bin != int64(w.bin) || math.Abs(hz-44100.*float64(w.bin)/float64(n)) > 1e-4 || math.Abs(mag-w.mag) >= 1e-4 {
+			return fmt.Errorf("peak %d: want bin=%d magnitude=%.7f", i, w.bin, w.mag)
+		}
+	}
+	return nil
 }
