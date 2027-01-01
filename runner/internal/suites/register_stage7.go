@@ -207,9 +207,9 @@ func s7StartFaultProxy(cfg s7FaultProxyConfig) (*s7FaultProxy, error) {
 	return p, nil
 }
 
-func (p *s7FaultProxy) Addr() string        { return p.addr }
-func (p *s7FaultProxy) TotalBytes() uint64  { return p.c2sBytes.Load() + p.s2cBytes.Load() }
-func (p *s7FaultProxy) SetPaused(v bool)    { p.mu.Lock(); p.paused = v; p.mu.Unlock() }
+func (p *s7FaultProxy) Addr() string       { return p.addr }
+func (p *s7FaultProxy) TotalBytes() uint64 { return p.c2sBytes.Load() + p.s2cBytes.Load() }
+func (p *s7FaultProxy) SetPaused(v bool)   { p.mu.Lock(); p.paused = v; p.mu.Unlock() }
 func (p *s7FaultProxy) AddRule(r s7InterceptRule) {
 	p.mu.Lock()
 	p.rules = append(p.rules, r)
@@ -352,6 +352,12 @@ type s7MaelstromMsg struct {
 	Body map[string]any `json:"body"`
 }
 
+// Message IDs are scoped to their sender, not globally unique across nodes.
+type s7ClientReplyKey struct {
+	client string
+	id     int64
+}
+
 type s7NemesisCfg struct {
 	MinLatency time.Duration
 	MaxLatency time.Duration
@@ -390,7 +396,7 @@ type s7Cluster struct {
 	partActive    bool
 	asymDrops     map[string]float64
 	nemesis       s7NemesisCfg
-	pendingRPCs   map[int64]chan s7MaelstromMsg
+	pendingRPCs   map[s7ClientReplyKey]chan s7MaelstromMsg
 	nextMsgID     atomic.Int64
 	maxPeakRSS    uint64
 	invocations   int
@@ -424,7 +430,7 @@ func s7NewCluster(ctx CustomRunContext, numNodes int, seed uint64, nodeArgv func
 		partitions:  make(map[string]int),
 		asymDrops:   make(map[string]float64),
 		nemesis:     nemesis,
-		pendingRPCs: make(map[int64]chan s7MaelstromMsg),
+		pendingRPCs: make(map[s7ClientReplyKey]chan s7MaelstromMsg),
 	}, nil
 }
 
@@ -535,9 +541,10 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		if rawReplyTo, ok := msg.Body["in_reply_to"]; ok {
 			if replyTo, okNum := s7ToInt64(rawReplyTo); okNum {
 				c.mu.Lock()
-				ch, waiting := c.pendingRPCs[replyTo]
+				key := s7ClientReplyKey{client: msg.Dest, id: replyTo}
+				ch, waiting := c.pendingRPCs[key]
 				if waiting {
-					delete(c.pendingRPCs, replyTo)
+					delete(c.pendingRPCs, key)
 				}
 				c.mu.Unlock()
 				if waiting {
@@ -712,8 +719,14 @@ func (c *s7Cluster) SendClientRPC(clientID, dest string, body map[string]any, ti
 		c.mu.Unlock()
 		return s7MaelstromMsg{}, fmt.Errorf("node %q not alive", dest)
 	}
-	c.pendingRPCs[msgID] = ch
+	key := s7ClientReplyKey{client: clientID, id: msgID}
+	c.pendingRPCs[key] = ch
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pendingRPCs, key)
+		c.mu.Unlock()
+	}()
 
 	raw, err := json.Marshal(s7MaelstromMsg{Src: clientID, Dest: dest, Body: bodyCopy})
 	if err != nil {
@@ -734,14 +747,8 @@ func (c *s7Cluster) SendClientRPC(clientID, dest string, body map[string]any, ti
 	case rep := <-ch:
 		return rep, nil
 	case <-t.C:
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return s7MaelstromMsg{}, fmt.Errorf("RPC msg_id=%d to %s timed out", msgID, dest)
 	case <-ctxDone:
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return s7MaelstromMsg{}, c.ctx.Ctx.Err()
 	}
 }
