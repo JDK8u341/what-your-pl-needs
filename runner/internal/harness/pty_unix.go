@@ -246,7 +246,7 @@ func (b *unixManagedBackend) SignalTerm() error {
 }
 
 func (b *unixManagedBackend) Kill() error {
-	_ = b.stdinW.Close()
+	defer b.stdinW.Close()
 	b.killOnce.Do(func() {
 		if b.pid > 0 {
 			_ = syscall.Kill(-b.pid, syscall.SIGKILL)

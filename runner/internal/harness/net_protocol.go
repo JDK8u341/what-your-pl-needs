@@ -36,13 +36,13 @@ type safeWriteCloser struct {
 	mu        sync.Mutex
 	f         io.WriteCloser
 	closeOnce sync.Once
-	closed    bool
+	closed    atomic.Bool
 }
 
 func (s *safeWriteCloser) Write(p []byte) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.f == nil {
+	if s.closed.Load() || s.f == nil {
 		return 0, io.ErrClosedPipe
 	}
 	return s.f.Write(p)
@@ -51,12 +51,11 @@ func (s *safeWriteCloser) Write(p []byte) (int, error) {
 func (s *safeWriteCloser) Close() error {
 	var err error
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		f := s.f
-		s.mu.Unlock()
-		if f != nil {
-			err = f.Close()
+		// The underlying OS pipe supports concurrent Write/Close. Never take
+		// the write lock here: Close must interrupt a write waiting for a reader.
+		s.closed.Store(true)
+		if s.f != nil {
+			err = s.f.Close()
 		}
 	})
 	return err
@@ -714,14 +713,14 @@ func StartFaultProxy(cfg FaultProxyConfig) (*FaultProxy, error) {
 	return p, nil
 }
 
-func (p *FaultProxy) Addr() string                 { return p.addr }
-func (p *FaultProxy) ClientToServerBytes() uint64  { return p.c2sBytes.Load() }
-func (p *FaultProxy) ServerToClientBytes() uint64  { return p.s2cBytes.Load() }
-func (p *FaultProxy) TotalBytes() uint64           { return p.c2sBytes.Load() + p.s2cBytes.Load() }
-func (p *FaultProxy) PacketsForwarded() uint64     { return p.forwarded.Load() }
-func (p *FaultProxy) PacketsDropped() uint64       { return p.dropped.Load() }
-func (p *FaultProxy) PacketsDuped() uint64         { return p.duped.Load() }
-func (p *FaultProxy) PacketsReordered() uint64     { return p.reordered.Load() }
+func (p *FaultProxy) Addr() string                { return p.addr }
+func (p *FaultProxy) ClientToServerBytes() uint64 { return p.c2sBytes.Load() }
+func (p *FaultProxy) ServerToClientBytes() uint64 { return p.s2cBytes.Load() }
+func (p *FaultProxy) TotalBytes() uint64          { return p.c2sBytes.Load() + p.s2cBytes.Load() }
+func (p *FaultProxy) PacketsForwarded() uint64    { return p.forwarded.Load() }
+func (p *FaultProxy) PacketsDropped() uint64      { return p.dropped.Load() }
+func (p *FaultProxy) PacketsDuped() uint64        { return p.duped.Load() }
+func (p *FaultProxy) PacketsReordered() uint64    { return p.reordered.Load() }
 
 func (p *FaultProxy) SetPaused(paused bool) {
 	p.mu.Lock()
