@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/config"
@@ -70,16 +71,28 @@ Exit Codes:
 func cmdList(args []string, reg *suites.Registry, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	stageFilter := fs.Int("stage", 0, "Filter by stage number (1-10)")
+	stageFilter := 0
+	fs.Func("stage", "Filter by stage number (1-10)", func(value string) error {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 1 || n > 10 {
+			return fmt.Errorf("stage must be 1-10, got %q", value)
+		}
+		stageFilter = n
+		return nil
+	})
 	asJSON := fs.Bool("json", false, "Output challenge catalog as JSON")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "wypn list: unexpected positional arguments %v\n", fs.Args())
+		return 2
+	}
 	all := reg.All()
 	filtered := make([]suites.ChallengeSuite, 0, len(all))
 	for _, s := range all {
-		if *stageFilter > 0 && s.Stage != *stageFilter {
+		if stageFilter > 0 && s.Stage != stageFilter {
 			continue
 		}
 		filtered = append(filtered, s)
