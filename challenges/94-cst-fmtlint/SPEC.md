@@ -106,14 +106,14 @@ FUNCTION apply_fixes_safely(src: Bytes, edits: Array<TextEdit>) -> Bytes:
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
 | `smoke` | `fmt_roundtrip_and_check_diff` | Format messy `MiniML` file, verify `--check` reports unified diff (`exit 1`) before formatting and `exit 0` after formatting | `CustomFunc` (`diffx` + exit checks) |
-| `conformance` | `fmt_100_comment_trivia_idempotent` | 100 adversarial `MiniML` files with inline/trailing/nested `(* (* ... *) *)` comments inside binary ops, params, and empty blocks across widths `40`/`80`/`120`: verify AST equivalence via `#92`, zero comment text loss, and byte-exact `fmt(fmt(S)) == fmt(S)` | `CustomFunc` (AST eq + comments eq + idempotence) |
-| `conformance` | `lint_8_rules_and_same_line_autofix` | Corpus triggering all 8 rules (`L001..L008`), including **multiple fixable smells on the same line** (`if not (not (x = true)) then true else false`): verify `--lint --json` spans, `--fix` yields clean `#92` type-checking code and zero fixable warnings | `CustomFunc` + `CanonicalJSON` |
+| `conformance` | `fmt_100_comment_trivia_idempotent` | 100 adversarial `MiniML` files with inline/trailing/nested `(* (* ... *) *)` comments inside binary ops, params, and empty blocks across widths `40`/`80`/`120`: verify AST equivalence for the generated, canonical-spelling fixtures by comparing the full MiniML grammatical token sequence (which also checks the exact comment anchors, independent of an installed #92 executable), zero comment text loss, and byte-exact `fmt(fmt(S)) == fmt(S)` | `CustomFunc` (AST eq + comments eq + idempotence) |
+| `conformance` | `lint_8_rules_and_same_line_autofix` | Corpus triggering all 8 rules (`L001..L008`), including **multiple fixable smells on the same line** (`if not (not (x = true)) then true else false`): verify `lint --json` spans at the triggering source occurrences, and `--fix` yields the independently known type-correct rewrites with unchanged unaffected tokens and zero fixable warnings | `CustomFunc` + `CanonicalJSON` |
 | `adversarial` | `fmtlint_syntax_error_and_bad_flags` | Unclosed nested comment `(* (* *)`, syntax error → exit `1`; `--print-width 0` → exit `2` | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_deep_nested_cst_formatting` | Format deeply nested `MiniML` source files of `N=500` vs `10N=5,000` lines (500+ nested `let`/`match`/`if` expressions + comments) at width `80` | Exact formatted SHA-256 + idempotence, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-04`, `DP-13`, `DP-15` |
+| `stress_deep_nested_cst_formatting` | Format deeply nested `MiniML` source files of `N=500` vs `10N=5,000` lines (500+ nested `let`/`match`/`if` expressions + comments) at width `80` | Exact token/comment sequence vs. input; formatted SHA-256 and bytes identical across two width-80 passes (the CLI does not prescribe a unique whitespace layout), `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-04`, `DP-13`, `DP-15` |
 
 ---
 

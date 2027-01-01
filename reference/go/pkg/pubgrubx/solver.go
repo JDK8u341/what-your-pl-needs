@@ -662,6 +662,15 @@ func buildConflictProof(root *incompatibility, all []*incompatibility, ps *parti
 		visited.Put(inc.ID, true)
 		for _, t := range inc.Terms {
 			pkgSet.Put(t.Pkg, true)
+			// A learned clause alone can omit the package that established
+			// a premise. Visit the derivation of every satisfied term, not
+			// just one hop from the final conflict.
+			if si := ps.satisfierIndex(t); si >= 0 {
+				cause := ps.assigns[si].Cause
+				if cause >= 0 && cause < len(all) && cause != inc.ID {
+					walk(all[cause])
+				}
+			}
 		}
 		if inc.Cause == causeConflict || inc.Cause == causeNoVersions {
 			if inc.Parent1 >= 0 && inc.Parent1 < len(all) {
@@ -676,11 +685,6 @@ func buildConflictProof(root *incompatibility, all []*incompatibility, ps *parti
 		}
 	}
 	walk(root)
-	for _, t := range root.Terms {
-		if si := ps.satisfierIndex(t); si >= 0 && ps.assigns[si].Cause >= 0 && ps.assigns[si].Cause < len(all) {
-			walk(all[ps.assigns[si].Cause])
-		}
-	}
 	var pkgs []string
 	pkgSet.ForEach(func(k string, _ bool) { pkgs = append(pkgs, k) })
 	sortx.SortStable(pkgs, strings.Compare)

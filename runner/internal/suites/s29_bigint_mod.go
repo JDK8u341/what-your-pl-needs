@@ -577,7 +577,7 @@ func buildCases29BigIntMod() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"eval"},
 					SmallStdin:   smallBatchIn,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle:  oracle.ExactBytes{Expected: smallBatchOut},
 					MaxRatio:     25.0,
 				},

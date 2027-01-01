@@ -158,18 +158,18 @@ FUNCTION finish(st: DecoderState, out, stats):
 ### Gate 1 — Functional, Conformance & Adversarial Correctness
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
-| `smoke` | `empty` | `""` → stdout `""`, stderr `bytes=0 chars=0 lines=0 invalid=0\n`, exit `0` | `ExactBytes` + `StderrKV` |
-| `smoke` | `valid_multibyte` | ASCII + Latin `é` (2B) + CJK `汉字` (3B) + Emoji `🚀` (4B) + `\x00` NUL byte; exit `0` | `ExactBytes` + `StderrKV` |
-| `conformance` | `boundary_scalars` | Exact min/max of each byte length (`U+0000`, `U+007F`, `U+0080`, `U+07FF`, `U+0800`, `U+D7FF`, `U+E000`, `U+FFFF`, `U+10000`, `U+10FFFF`); exit `0` | `ExactBytes` + `StderrKV` |
-| `conformance` | `overlong_vectors` | Markus Kuhn §4 overlongs (`C0 AF`, `E0 80 AF`, `F0 80 80 AF`, `C1 BF`, `E0 9F BF`, `F0 8F BF BF`); exit `1` | `ExactBytes` + `StderrKV` |
-| `conformance` | `surrogates_and_oob` | Markus Kuhn §5 surrogates (`ED A0 80`, `ED BF BF`, paired `ED A0 80 ED B0 80`) & out-of-range (`F4 90 80 80`, `F5 80 80 80`, `FE`, `FF`); exit `1` | `ExactBytes` + `StderrKV` |
-| `adversarial` | `truncated_and_resync` | Truncated 2/3/4-byte prefixes followed immediately by valid ASCII/emoji (`F0 90 80 41`, `E2 82` at EOF, lone continuation `80 80`); exit `1` | `ExactBytes` + `StderrKV` |
-| `adversarial` | `chunk_boundary_split` | 4-byte emojis positioned directly across offsets `4095`, `8191`, `32767`, `65535`; exit `0` | `ExactBytes` + `StderrKV` |
+| `smoke` | `empty` | `""` → stdout `""`, stderr `bytes=0 chars=0 lines=0 invalid=0\n`, exit `0` | `ExactBytes` + `ExactUTF8Metrics` |
+| `smoke` | `valid_multibyte` | ASCII + Latin `é` (2B) + CJK `汉字` (3B) + Emoji `🚀` (4B) + `\x00` NUL byte; exit `0` | `ExactBytes` + `ExactUTF8Metrics` |
+| `conformance` | `boundary_scalars` | Exact min/max of each byte length (`U+0000`, `U+007F`, `U+0080`, `U+07FF`, `U+0800`, `U+D7FF`, `U+E000`, `U+FFFF`, `U+10000`, `U+10FFFF`); exit `0` | `ExactBytes` + `ExactUTF8Metrics` |
+| `conformance` | `overlong_vectors` | Markus Kuhn §4 overlongs (`C0 AF`, `E0 80 AF`, `F0 80 80 AF`, `C1 BF`, `E0 9F BF`, `F0 8F BF BF`); exit `1` | `ExactBytes` + `ExactUTF8Metrics` |
+| `conformance` | `surrogates_and_oob` | Markus Kuhn §5 surrogates (`ED A0 80`, `ED BF BF`, paired `ED A0 80 ED B0 80`) & out-of-range (`F4 90 80 80`, `F5 80 80 80`, `FE`, `FF`); exit `1` | `ExactBytes` + `ExactUTF8Metrics` |
+| `adversarial` | `truncated_and_resync` | Truncated 2/3/4-byte prefixes followed immediately by valid ASCII/emoji (`F0 90 80 41`, `E2 82` at EOF, lone continuation `80 80`); exit `1` | `ExactBytes` + `ExactUTF8Metrics` |
+| `adversarial` | `chunk_boundary_split` | 4-byte emojis positioned directly across offsets `4095`, `8191`, `32767`, `65535`; exit `0` | `ExactBytes` + `ExactUTF8Metrics` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_rss_32mb` | 32 MB mixed valid UTF-8 + injected invalid bytes | `PeakRSS <= M_base + 24 MB`, timeout `30s` | `DP-06` (streaming bounded RAM) |
+| `stress_rss_32mb` | 32 MB mixed valid UTF-8 + injected invalid bytes | `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming bounded RAM) |
 | `stress_scaling` | $N = 1\text{ MB}$ vs $10N = 10\text{ MB}$ UTF-8 stream | `ScalingRatio <= 15.0`, timeout `30s` | `DP-01` & `DP-02` (linear decoding) |
 
 ---

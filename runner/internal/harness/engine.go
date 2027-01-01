@@ -127,6 +127,7 @@ type ChallengeResult struct {
 
 // RunOptions configures how the Runner executes suites.
 type RunOptions struct {
+	SoakSeconds   int
 	ReproDir      string
 	SkipStress    bool
 	Verbose       bool
@@ -669,6 +670,7 @@ func (r *Runner) runSingleCaseInternal(
 			}
 		}
 		cctx := suites.CustomRunContext{
+			SoakSeconds:    r.Options.SoakSeconds,
 			Ctx:            ctxCase,
 			BaseCmd:        append([]string(nil), baseCmd...),
 			WorkDir:        workDir,

@@ -64,18 +64,18 @@ func s64CommitLog() ChallengeSuite {
 				{
 					Name:               "stress_partition_throughput_and_recovery",
 					Category:           "stress",
-					Description:        "N=500 vs 10N=5000 records across 4 partitions with rolling segments and restart read-back",
-					Timeout:            35 * time.Second,
+					Description:        "N=5000 vs 10N=50000 records across 4 partitions with rolling segments and restart read-back",
+					Timeout:            60 * time.Second,
 					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 32 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s64MakeStressRun(500),
+							SmallCustomRun:  s64MakeStressRun(5000),
 							MinBaseDuration: 30 * time.Millisecond,
 						},
 					},
-					CustomRun: s64MakeStressRun(5000),
+					CustomRun: s64MakeStressRun(50000),
 				},
 			}
 		},
@@ -448,7 +448,7 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 		_ = os.RemoveAll(dataDir)
 		defer os.RemoveAll(dataDir)
 
-		proc, addr, err := s64StartServer(ctx, dataDir, "--segment-bytes", "8192", "--index-interval-bytes", "512")
+		proc, addr, err := s64StartServer(ctx, dataDir, "--segment-bytes", "262144", "--index-interval-bytes", "512")
 		if err != nil {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), Message: err.Error()}
 		}
@@ -461,6 +461,8 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 		var wg sync.WaitGroup
 		parts := 4
 		perP := total / parts
+		pad := strings.Repeat("p", 1200)
+		payload := func(part, i int) string { return fmt.Sprintf("p%d-%05d-%s", part, i, pad) }
 		for p := 0; p < parts; p++ {
 			wg.Add(1)
 			go func(part int) {
@@ -477,7 +479,7 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 						return
 					}
-					res, err := s64Do(c, r, "PRODUCE", "bench", ps, fmt.Sprintf("p%d-%05d", part, i))
+					res, err := s64Do(c, r, "PRODUCE", "bench", ps, payload(part, i))
 					if err != nil || res.Kind != ':' || res.Int != int64(i) {
 						errs.Add(1)
 						return
@@ -490,7 +492,7 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 		// Run concurrent fast, slow (throttled), and offset-0 replay consumers on partition 0
 		var consErrs atomic.Int64
 		var consWG sync.WaitGroup
-		consumeAll := func(delayEvery int) {
+		consumeAll := func(part, delayEvery int) {
 			defer consWG.Done()
 			c, cerr := s7DialContext(ctx, "tcp", addr, 3*time.Second)
 			if cerr != nil {
@@ -504,13 +506,13 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 				if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 					return
 				}
-				f, ferr := s64Do(c, r, "FETCH", "bench", "0", strconv.Itoa(off), "64")
+				f, ferr := s64Do(c, r, "FETCH", "bench", strconv.Itoa(part), strconv.Itoa(off), "64")
 				if ferr != nil || f.Kind != '*' || len(f.Arr) == 0 || len(f.Arr)%2 != 0 {
 					consErrs.Add(1)
 					return
 				}
 				for j := 0; j < len(f.Arr); j += 2 {
-					if f.Arr[j].Int != int64(off) || f.Arr[j+1].Str != fmt.Sprintf("p0-%05d", off) {
+					if f.Arr[j].Int != int64(off) || f.Arr[j+1].Str != payload(part, off) {
 						consErrs.Add(1)
 						return
 					}
@@ -521,10 +523,12 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 				}
 			}
 		}
-		consWG.Add(3)
-		go consumeAll(0) // fast consumer
-		go consumeAll(2) // slow throttled consumer
-		go consumeAll(0) // offset-0 replay consumer
+		for part := 0; part < parts; part++ {
+			consWG.Add(3)
+			go consumeAll(part, 0)
+			go consumeAll(part, 2)
+			go consumeAll(part, 0)
+		}
 		consWG.Wait()
 
 		out1 := s7StopGracefully(proc, 3*time.Second)
@@ -533,16 +537,22 @@ func s64MakeStressRun(total int) func(CustomRunContext) CustomRunResult {
 		}
 
 		// Restart and verify random tail read on every partition
-		proc2, addr2, err := s64StartServer(ctx, dataDir, "--segment-bytes", "8192", "--index-interval-bytes", "512")
+		proc2, addr2, err := s64StartServer(ctx, dataDir, "--segment-bytes", "262144", "--index-interval-bytes", "512")
 		if err != nil {
 			return CustomRunResult{Passed: false, PeakRSSBytes: out1.PeakRSSBytes, InvocationCount: 2, Message: err.Error()}
 		}
 		c2, _ := s7DialContext(ctx, "tcp", addr2, 3*time.Second)
 		r2 := bufio.NewReader(c2)
 		for p := 0; p < parts; p++ {
+			info, err := s64Do(c2, r2, "INFO", "bench", strconv.Itoa(p))
+			if err != nil || info.Kind != '*' || len(info.Arr) < 3 || info.Arr[2].Int < 6 {
+				c2.Close()
+				out2 := s7StopGracefully(proc2, 2*time.Second)
+				return CustomRunResult{PeakRSSBytes: s7MaxU64(out1.PeakRSSBytes, out2.PeakRSSBytes), InvocationCount: 2, Message: fmt.Sprintf("partition %d did not roll five times: %v %v", p, info, err)}
+			}
 			last := perP - 1
 			f, err := s64Do(c2, r2, "FETCH", "bench", strconv.Itoa(p), strconv.Itoa(last), "1")
-			if err != nil || f.Kind != '*' || len(f.Arr) != 2 || f.Arr[1].Str != fmt.Sprintf("p%d-%05d", p, last) {
+			if err != nil || f.Kind != '*' || len(f.Arr) != 2 || f.Arr[1].Str != payload(p, last) {
 				c2.Close()
 				out2 := s7StopGracefully(proc2, 2*time.Second)
 				return CustomRunResult{Passed: false, PeakRSSBytes: s7MaxU64(out1.PeakRSSBytes, out2.PeakRSSBytes), InvocationCount: 2, Message: fmt.Sprintf("tail verify p=%d got=%v err=%v", p, f, err)}

@@ -165,7 +165,8 @@ FUNCTION remove_dot_segments(input: String) -> String:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_deep_dot_segments` | `norm` & `url-resolve` with 20,000 alternating `dir/../` segments | Exact output, timeout `10s`, `PeakRSS <= M_base + 24 MB` | `DP-01` (catches $O(n^2)$ string re-slicing in `remove_dot_segments`) |
+| `stress_deep_dot_segments_norm` | Deep alternating d/../ argv segments via norm (20,000 on Unix; 4,000 on Windows to fit argv) | Exact output, timeout `10s`, `PeakRSS <= M_base + 24 MiB` | `DP-01` (catches $O(n^2)$ string re-slicing in `remove_dot_segments`) |
+| `stress_deep_dot_segments_resolve` | Same deep alternating path segments via url-resolve (20,000 on Unix; 4,000 on Windows) | Exact output, timeout `10s`, `PeakRSS <= M_base + 24 MiB` | `DP-01` (catches $O(n^2)$ string re-slicing in `remove_dot_segments`) |
 
 ---
 

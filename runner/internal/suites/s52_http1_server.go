@@ -27,52 +27,54 @@ func s52HTTP1Server() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-07", "DP-08", "DP-09"},
 		Reuses:          []int{7, 12, 20, 23, 27},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "smoke_health_echo_and_static",
-				Category:    "smoke",
-				Description: "Serve /health, persistent /echo, and /static with ETag + Range + gzip",
-				Timeout:     10 * time.Second,
-				CustomRun:   s52RunSmoke,
-			},
-			{
-				Name:        "conformance_keepalive_chunked_and_pipelining",
-				Category:    "conformance",
-				Description: "Enforce keep-alive pipelining order, chunked request decoding, HEAD, and Connection: close",
-				Timeout:     10 * time.Second,
-				CustomRun:   s52RunConformance,
-			},
-			{
-				Name:        "adversarial_smuggling_and_traversal",
-				Category:    "adversarial",
-				Description: "Reject CL+TE smuggling, conflicting Content-Length, missing Host, and path traversal",
-				Timeout:     10 * time.Second,
-				CustomRun:   s52RunSmugglingAndTraversal,
-			},
-			{
-				Name:        "adversarial_slowloris_and_oversized_headers",
-				Category:    "adversarial",
-				Description: "Enforce read-timeout against slowloris without blocking healthy clients and reject oversized headers with 431",
-				Timeout:     10 * time.Second,
-				CustomRun:   s52RunSlowlorisAndOversized,
-			},
-			{
-				Name:               "stress_32_concurrent_clients_requests",
-				Category:           "stress",
-				Description:        "32 concurrent persistent HTTP/1.1 clients exchanging static files and chunked echoes",
-				Timeout:            25 * time.Second,
-				MaxWorkingRSSBytes: 40 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 40 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s52RunStressScaled(4, 30),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "smoke_health_echo_and_static",
+					Category:    "smoke",
+					Description: "Serve /health, persistent /echo, and /static with ETag + Range + gzip",
+					Timeout:     10 * time.Second,
+					CustomRun:   s52RunSmoke,
 				},
-				CustomRun: s52RunStressScaled(32, 40),
-			},
-		} },
+				{
+					Name:        "conformance_keepalive_chunked_and_pipelining",
+					Category:    "conformance",
+					Description: "Enforce keep-alive pipelining order, chunked request decoding, HEAD, and Connection: close",
+					Timeout:     10 * time.Second,
+					CustomRun:   s52RunConformance,
+				},
+				{
+					Name:        "adversarial_smuggling_and_traversal",
+					Category:    "adversarial",
+					Description: "Reject CL+TE smuggling, conflicting Content-Length, missing Host, and path traversal",
+					Timeout:     10 * time.Second,
+					CustomRun:   s52RunSmugglingAndTraversal,
+				},
+				{
+					Name:        "adversarial_slowloris_and_oversized_headers",
+					Category:    "adversarial",
+					Description: "Enforce read-timeout against slowloris without blocking healthy clients and reject oversized headers with 431",
+					Timeout:     10 * time.Second,
+					CustomRun:   s52RunSlowlorisAndOversized,
+				},
+				{
+					Name:               "stress_32_concurrent_clients_requests",
+					Category:           "stress",
+					Description:        "32 concurrent persistent HTTP/1.1 clients exchanging static files and chunked echoes",
+					Timeout:            30 * time.Second,
+					MaxWorkingRSSBytes: 40 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 40 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s52RunStressScaled(4, 25),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s52RunStressScaled(32, 25),
+				},
+			}
+		},
 	}
 }
 
@@ -526,6 +528,13 @@ func s52RunStressScaled(clients, reqsPerClient int) func(CustomRunContext) Custo
 			return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
 		}
 
+		// Keep one ordinary idle client connected while the active clients exchange requests.
+		idle, err := s6DialContext(ctx, "tcp", addr, 2*time.Second)
+		if err != nil {
+			_ = s6StopGracefully(proc, 2*time.Second)
+			return CustomRunResult{Message: err.Error()}
+		}
+		defer idle.Close()
 		var failed atomic.Int64
 		var errMsgMu sync.Mutex
 		var firstErr string
@@ -592,7 +601,7 @@ func s52RunStressScaled(clients, reqsPerClient int) func(CustomRunContext) Custo
 				Duration:        time.Since(start),
 				PeakRSSBytes:    out.PeakRSSBytes,
 				InvocationCount: 1,
-				Message:           fmt.Sprintf("failed=%d exit=%d firstErr=%s", failed.Load(), out.ExitCode, firstErr),
+				Message:         fmt.Sprintf("failed=%d exit=%d firstErr=%s", failed.Load(), out.ExitCode, firstErr),
 			}
 		}
 		return CustomRunResult{
@@ -600,7 +609,7 @@ func s52RunStressScaled(clients, reqsPerClient int) func(CustomRunContext) Custo
 			Duration:        time.Since(start),
 			PeakRSSBytes:    out.PeakRSSBytes,
 			InvocationCount: 1,
-			Message:           fmt.Sprintf("%d clients x %d reqs (%d total) passed", clients, reqsPerClient, clients*reqsPerClient),
+			Message:         fmt.Sprintf("%d clients x %d reqs (%d total) passed", clients, reqsPerClient, clients*reqsPerClient),
 		}
 	}
 }

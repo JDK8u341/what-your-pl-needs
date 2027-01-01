@@ -65,18 +65,18 @@ func s69MiniDynamo() ChallengeSuite {
 				{
 					Name:               "stress_5node_concurrent_quorum_and_handoff",
 					Category:           "stress",
-					Description:        "5-node Dynamo N=200 vs 10N=2000 concurrent causal PUT/GET requests under replica churn",
-					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Description:        "5-node Dynamo N=1000 vs 10N=10000 quorum keys, CV, Merkle divergence repair and scale-out",
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s69MakeStressRun(200),
+							SmallCustomRun:  s69MakeStressRun(1000),
 							MinBaseDuration: 30 * time.Millisecond,
 						},
 					},
-					CustomRun: s69MakeStressRun(2000),
+					CustomRun: s69MakeStressRun(10000),
 				},
 			}
 		},
@@ -363,8 +363,11 @@ func s69RunHandoffAndReadRepair(ctx CustomRunContext) CustomRunResult {
 }
 
 func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
+	return s69RunRingWorkload(ctx, 1000)
+}
+func s69RunRingWorkload(ctx CustomRunContext, numKeys int) CustomRunResult {
 	start := time.Now()
-	baseDir := filepath.Join(ctx.WorkDir, "s69_skew")
+	baseDir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s69_skew_%d", numKeys))
 	_ = os.RemoveAll(baseDir)
 	defer os.RemoveAll(baseDir)
 
@@ -384,24 +387,28 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 		return CustomRunResult{Passed: false, PeakRSSBytes: rss, InvocationCount: inv, Message: err.Error()}
 	}
 
-	// Load 1000 keys concurrently (~120 bytes payload each) across 5 nodes
-	const numKeys = 1000
+	// Load the exact advertised number of keys (~120 bytes payload each) across 5 nodes.
 	pad := strings.Repeat("x", 110)
 	var errs atomic.Int64
 	var wg sync.WaitGroup
 	workers := 16
-	perW := numKeys / workers
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(wid int) {
 			defer wg.Done()
-			for i := 0; i < perW; i++ {
+			for idx := wid; idx < numKeys; idx += workers {
 				if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 					return
 				}
-				idx := wid*perW + i
-				c, _, err := s69HTTPJSON(cl, "PUT", fmt.Sprintf("http://%s/kv/key-%05d", nodes[idx%5].addr, idx), map[string]any{"value": fmt.Sprintf("val-%05d-%s", idx, pad)})
+				want := fmt.Sprintf("val-%05d-%s", idx, pad)
+				c, _, err := s69HTTPJSON(cl, "PUT", fmt.Sprintf("http://%s/kv/key-%05d", nodes[idx%5].addr, idx), map[string]any{"value": want})
 				if err != nil || c != 200 {
+					errs.Add(1)
+					continue
+				}
+				gc, g, ge := s69HTTPJSON(cl, "GET", fmt.Sprintf("http://%s/kv/key-%05d", nodes[(idx+1)%5].addr, idx), nil)
+				vals, _ := g["values"].([]any)
+				if ge != nil || gc != 200 || len(vals) != 1 || vals[0] != want {
 					errs.Add(1)
 				}
 			}
@@ -414,7 +421,7 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 	}
 
 	// Check CV < 15% on /_ring/distribution
-	_, dist, _ := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_ring/distribution", nil)
+	distStatus, dist, distErr := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_ring/distribution", nil)
 	countsMap, _ := dist["counts"].(map[string]any)
 	var counts []float64
 	var sum float64
@@ -429,7 +436,7 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 		sq += (c - mean) * (c - mean)
 	}
 	cv := math.Sqrt(sq/5.0) / mean
-	if cv >= 0.15 {
+	if distErr != nil || distStatus != 200 || sum <= 0 || math.IsNaN(cv) || cv >= 0.15 {
 		rss, inv := s69CloseNodes(nodes)
 		return CustomRunResult{Passed: false, PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("vnode CV=%.4f >= 0.15 counts=%v", cv, counts)}
 	}
@@ -441,10 +448,12 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 		_, g0, _ := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_internal/get?key="+k, nil)
 		_, g1, _ := s69HTTPJSON(cl, "GET", "http://"+nodes[1].addr+"/_internal/get?key="+k, nil)
 		if g0 != nil && g0["found"] == true && g1 != nil && g1["found"] == true {
-			_, _, _ = s69HTTPJSON(cl, "POST", "http://"+nodes[1].addr+"/_local/tamper", map[string]any{
+			tamperStatus, _, tamperErr := s69HTTPJSON(cl, "POST", "http://"+nodes[1].addr+"/_local/tamper", map[string]any{
 				"key": k, "value": "corrupted", "vc": map[string]any{"n0": 99},
 			})
-			tamperedKeys = append(tamperedKeys, k)
+			if tamperErr == nil && tamperStatus == 200 {
+				tamperedKeys = append(tamperedKeys, k)
+			}
 		}
 	}
 	beforeBytes := nodes[1].proxy.TotalBytes()
@@ -458,11 +467,11 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 	}
 	// Verify all 3 tampered keys converged between n0 and n1 after Merkle anti-entropy sync
 	for _, tk := range tamperedKeys {
-		_, r0, e0 := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_internal/get?key="+tk, nil)
-		_, r1, e1 := s69HTTPJSON(cl, "GET", "http://"+nodes[1].addr+"/_internal/get?key="+tk, nil)
+		st0, r0, e0 := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_internal/get?key="+tk, nil)
+		st1, r1, e1 := s69HTTPJSON(cl, "GET", "http://"+nodes[1].addr+"/_internal/get?key="+tk, nil)
 		b0, _ := json.Marshal(r0)
 		b1, _ := json.Marshal(r1)
-		if e0 != nil || e1 != nil || string(b0) != string(b1) {
+		if e0 != nil || e1 != nil || st0 != 200 || st1 != 200 || r0["found"] != true || r1["found"] != true || string(b0) != string(b1) {
 			rss, inv := s69CloseNodes(nodes)
 			return CustomRunResult{Passed: false, PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("Merkle post-sync mismatch key=%s n0=%s n1=%s", tk, b0, b1)}
 		}
@@ -475,17 +484,20 @@ func s69RunSkewScaleMerkle(ctx CustomRunContext) CustomRunResult {
 		return CustomRunResult{Passed: false, PeakRSSBytes: rss, InvocationCount: inv, Message: err.Error()}
 	}
 	nodes = append(nodes, nh5)
-	_ = s69MeshJoin(cl, nodes, false)
-	_, distAfter, _ := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_ring/distribution", nil)
+	if err := s69MeshJoin(cl, nodes, true); err != nil {
+		rss, inv := s69CloseNodes(nodes)
+		return CustomRunResult{PeakRSSBytes: rss, InvocationCount: inv, Message: err.Error()}
+	}
+	afterStatus, distAfter, afterErr := s69HTTPJSON(cl, "GET", "http://"+nodes[0].addr+"/_ring/distribution", nil)
 	countsAfter, _ := distAfter["counts"].(map[string]any)
 	n5Count, _ := s7ToInt64(countsAfter["n5"])
 	moveRatio := float64(n5Count) / sum
 
 	rss, inv := s69CloseNodes(nodes)
-	if n5Count == 0 || moveRatio >= 0.25 {
+	if afterErr != nil || afterStatus != 200 || n5Count == 0 || moveRatio >= 0.25 {
 		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("scale-out moveRatio=%.4f >= 0.25 (n5=%d sum=%.0f)", moveRatio, n5Count, sum)}
 	}
-	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("CV=%.3f, scale-out=%.3f, Merkle traffic=%dB (<5%%)", cv, moveRatio, syncBytes)}
+	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("%d exact quorum PUT/GET; CV=%.3f, scale-out=%.3f, Merkle traffic=%dB (<5%%)", numKeys, cv, moveRatio, syncBytes)}
 }
 
 func s69RunAdversarial(ctx CustomRunContext) CustomRunResult {
@@ -511,61 +523,5 @@ func s69RunAdversarial(ctx CustomRunContext) CustomRunResult {
 }
 
 func s69MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
-	return func(ctx CustomRunContext) CustomRunResult {
-		start := time.Now()
-		baseDir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s69_stress_%d", totalOps))
-		_ = os.RemoveAll(baseDir)
-		defer os.RemoveAll(baseDir)
-
-		var nodes []*s69NodeHandle
-		for i := 0; i < 5; i++ {
-			nh, err := s69StartNode(ctx, fmt.Sprintf("n%d", i), filepath.Join(baseDir, fmt.Sprintf("n%d", i)), 64, 3, 2, 2)
-			if err != nil {
-				s69CloseNodes(nodes)
-				return CustomRunResult{Passed: false, Message: err.Error()}
-			}
-			nodes = append(nodes, nh)
-		}
-		tr := &http.Transport{MaxIdleConnsPerHost: 64}
-		cl := &http.Client{Transport: tr, Timeout: 6 * time.Second}
-		_ = s69MeshJoin(cl, nodes, false)
-
-		workStart := time.Now()
-		var errs atomic.Int64
-		var wg sync.WaitGroup
-		workers := 8
-		perW := totalOps / workers
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(wid int) {
-				defer wg.Done()
-				for i := 0; i < perW; i++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-						return
-					}
-					key := fmt.Sprintf("sk-%d-%d", wid, i%25)
-					val := fmt.Sprintf("v-%d-%d", wid, i)
-					coord := nodes[(wid+i)%5].addr
-					// Causal Read-Modify-Write
-					_, prev, _ := s69HTTPJSON(cl, "GET", "http://"+coord+"/kv/"+key, nil)
-					body := map[string]any{"value": val}
-					if prev != nil && prev["context"] != nil {
-						body["context"] = prev["context"]
-					}
-					c, _, err := s69HTTPJSON(cl, "PUT", "http://"+coord+"/kv/"+key, body)
-					if err != nil || c != 200 {
-						errs.Add(1)
-					}
-				}
-			}(w)
-		}
-		wg.Wait()
-		_ = workStart
-		workDur := time.Since(start)
-		rss, inv := s69CloseNodes(nodes)
-		if errs.Load() > 0 {
-			return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("quorum op errors=%d", errs.Load())}
-		}
-		return CustomRunResult{Passed: true, Duration: workDur, PeakRSSBytes: rss, InvocationCount: inv, Message: fmt.Sprintf("5-node %d causal quorum RMW ops OK", workers*perW)}
-	}
+	return func(ctx CustomRunContext) CustomRunResult { return s69RunRingWorkload(ctx, totalOps) }
 }

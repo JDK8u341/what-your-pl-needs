@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,52 +31,54 @@ func s60BittorrentPeer() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-07", "DP-09", "DP-10"},
 		Reuses:          []int{6, 12, 24, 53, 55},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "bencode_strict_and_info_hash",
-				Category:    "smoke",
-				Description: "Compute canonical Bencode SHA-1 info_hash and reject non-canonical Bencode encodings",
-				Timeout:     8 * time.Second,
-				CustomRun:   s60RunBencodeStrict,
-			},
-			{
-				Name:        "swarm_download_and_sha1_verification",
-				Category:    "conformance",
-				Description: "Download multi-piece torrent from 2 seeders via HTTP tracker and verify SHA-256",
-				Timeout:     15 * time.Second,
-				CustomRun:   s60RunSwarmDownload,
-			},
-			{
-				Name:        "peer_disconnect_and_byzantine_poison",
-				Category:    "adversarial",
-				Description: "Ban poisoned SHA-1 peer, survive disconnect, and re-fetch verified piece from honest peer",
-				Timeout:     15 * time.Second,
-				CustomRun:   s60RunByzantineAndDisconnect,
-			},
-			{
-				Name:        "corrupt_torrent_and_unreachable_tracker",
-				Category:    "adversarial",
-				Description: "Exit non-zero cleanly on corrupt .torrent or unreachable tracker without hanging",
-				Timeout:     10 * time.Second,
-				CustomRun:   s60RunCorruptAndUnreachable,
-			},
-			{
-				Name:               "stress_swarm_2mb_multi_peer_faults",
-				Category:           "stress",
-				Description:        "Download 2.5 MB torrent across 3 seeders + 1 poisoned peer within bounded memory",
-				Timeout:            30 * time.Second,
-				MaxWorkingRSSBytes: 48 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 48 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s60RunStressScaled(2, 256*1024),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "bencode_strict_and_info_hash",
+					Category:    "smoke",
+					Description: "Compute canonical Bencode SHA-1 info_hash and reject non-canonical Bencode encodings",
+					Timeout:     8 * time.Second,
+					CustomRun:   s60RunBencodeStrict,
 				},
-				CustomRun: s60RunStressScaled(3, 2560*1024),
-			},
-		} },
+				{
+					Name:        "swarm_download_and_sha1_verification",
+					Category:    "conformance",
+					Description: "Download multi-piece torrent from 2 seeders via HTTP tracker and verify SHA-256",
+					Timeout:     15 * time.Second,
+					CustomRun:   s60RunSwarmDownload,
+				},
+				{
+					Name:        "peer_disconnect_and_byzantine_poison",
+					Category:    "adversarial",
+					Description: "Ban poisoned SHA-1 peer, survive disconnect, and re-fetch verified piece from honest peer",
+					Timeout:     15 * time.Second,
+					CustomRun:   s60RunByzantineAndDisconnect,
+				},
+				{
+					Name:        "corrupt_torrent_and_unreachable_tracker",
+					Category:    "adversarial",
+					Description: "Exit non-zero cleanly on corrupt .torrent or unreachable tracker without hanging",
+					Timeout:     10 * time.Second,
+					CustomRun:   s60RunCorruptAndUnreachable,
+				},
+				{
+					Name:               "stress_swarm_2mb_multi_peer_faults",
+					Category:           "stress",
+					Description:        "Download across four controlled wire-protocol peers, with observed poison and mid-piece disconnect recovery",
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 48 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s60RunStressScaled(256 * 1024),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s60RunStressScaled(2560 * 1024),
+				},
+			}
+		},
 	}
 }
 
@@ -457,103 +461,231 @@ func s60RunCorruptAndUnreachable(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 2, Message: "corrupt torrent and unreachable tracker rejected cleanly"}
 }
 
-func s60RunStressScaled(honestSeeders, fileBytes int) func(CustomRunContext) CustomRunResult {
+// Four independent BEP 3 fixtures expose distinct availability. The honest
+// peers announce HAVE for pieces 0 and 1 only once their corresponding fault
+// is observed. The downloader is otherwise free to schedule blocks and peers
+// in any order. Thus a fast clean peer cannot accidentally bypass either fault.
+func s60RunStressScaled(fileBytes int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
 		dir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s60-stress-%d", time.Now().UnixNano()))
-		_ = os.MkdirAll(dir, 0o755)
+		if e := os.MkdirAll(dir, 0755); e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
 		defer os.RemoveAll(dir)
-
 		data := make([]byte, fileBytes)
-		for i := range data {
-			data[i] = byte((i*89 + 13) & 0xFF)
+		rng := s7NewSplitMix64(6032)
+		for i := 0; i < len(data); i += 8 {
+			v := rng.next()
+			for j := 0; j < 8 && i+j < len(data); j++ {
+				data[i+j] = byte(v >> uint(j*8))
+			}
 		}
-		wantSum := sha256.Sum256(data)
-		wantHex := hex.EncodeToString(wantSum[:])
-		goodPath := filepath.Join(dir, "good.bin")
-		_ = os.WriteFile(goodPath, data, 0o644)
-
-		badData := append([]byte(nil), data...)
-		for p := 0; p < len(badData); p += 32 * 1024 {
-			badData[p] ^= 0xAA
-		}
-		badPath := filepath.Join(dir, "bad.bin")
-		_ = os.WriteFile(badPath, badData, 0o644)
-
+		want := sha256.Sum256(data)
 		var peerAddrs []string
-		trURL, stopTr, err := s60StartTracker(ctx.Ctx, func() []string { return peerAddrs })
+		var peersMu sync.Mutex
+		trURL, stopTr, err := s60StartTracker(ctx.Ctx, func() []string { peersMu.Lock(); defer peersMu.Unlock(); return append([]string(nil), peerAddrs...) })
 		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
 		defer stopTr()
-
-		torBytes, _ := s60BuildTorrent("stress.bin", 32*1024, data, trURL)
+		tor, infoHash := s60BuildTorrent("stress.bin", 32*1024, data, trURL)
+		rawHash, e := hex.DecodeString(infoHash)
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
 		torPath := filepath.Join(dir, "stress.torrent")
-		_ = os.WriteFile(torPath, torBytes, 0o644)
-
-		var procs []ManagedProc
-		var peak uint64
-		stopAll := func() {
-			for _, p := range procs {
-				o := s6StopGracefully(p, 2*time.Second)
-				if o.PeakRSSBytes > peak {
-					peak = o.PeakRSSBytes
+		if e = os.WriteFile(torPath, tor, 0644); e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		stop := make(chan struct{})
+		defer close(stop)
+		badReady, dropReady := make(chan struct{}), make(chan struct{})
+		var badOnce, dropOnce sync.Once
+		var poisonBytes, cutBytes atomic.Int64
+		var poisoned [32 * 1024]bool
+		var poisonMu sync.Mutex
+		// Listen and register addresses before starting the SUT.
+		for peer := 0; peer < 4; peer++ {
+			ln, e := net.Listen("tcp", "127.0.0.1:0")
+			if e != nil {
+				return CustomRunResult{Message: e.Error()}
+			}
+			defer ln.Close()
+			peersMu.Lock()
+			peerAddrs = append(peerAddrs, ln.Addr().String())
+			peersMu.Unlock()
+			go func(ln net.Listener, mode int) {
+				for {
+					c, e := ln.Accept()
+					if e != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer c.Close()
+						done := make(chan struct{})
+						defer close(done)
+						go func() {
+							select {
+							case <-stop:
+								_ = c.Close()
+							case <-done:
+							}
+						}()
+						_ = c.SetDeadline(time.Now().Add(22 * time.Second))
+						var hs [68]byte
+						if _, e := io.ReadFull(c, hs[:]); e != nil || hs[0] != 19 || string(hs[1:20]) != "BitTorrent protocol" || !bytes.Equal(hs[28:48], rawHash) {
+							return
+						}
+						copy(hs[48:], []byte(fmt.Sprintf("-WYPN00-%012d", mode)))
+						if _, e = c.Write(hs[:]); e != nil {
+							return
+						}
+						pieces := len(data) / (32 * 1024)
+						var writeMu sync.Mutex
+						send := func(id byte, p []byte) error {
+							writeMu.Lock()
+							defer writeMu.Unlock()
+							buf := make([]byte, 5+len(p))
+							binary.BigEndian.PutUint32(buf[:4], uint32(1+len(p)))
+							buf[4] = id
+							copy(buf[5:], p)
+							_, e := io.Copy(c, bytes.NewReader(buf))
+							return e
+						}
+						bf := make([]byte, (pieces+7)/8)
+						for i := 0; i < pieces; i++ {
+							if (mode == 0 && i == 0) || (mode == 1 && i == 1) || (mode >= 2 && i >= 2) {
+								bf[i/8] |= 1 << uint(7-i%8)
+							}
+						}
+						if e = send(5, bf); e != nil {
+							return
+						}
+						if mode >= 2 {
+							go func() {
+								var bad, drop <-chan struct{} = badReady, dropReady
+								for bad != nil || drop != nil {
+									var idx uint32
+									select {
+									case <-bad:
+										idx = 0
+										bad = nil
+									case <-drop:
+										idx = 1
+										drop = nil
+									case <-done:
+										return
+									case <-stop:
+										return
+									}
+									var b [4]byte
+									binary.BigEndian.PutUint32(b[:], idx)
+									if send(4, b[:]) != nil {
+										return
+									}
+								}
+							}()
+						}
+						var hdr [4]byte
+						for {
+							if _, e = io.ReadFull(c, hdr[:]); e != nil {
+								return
+							}
+							sz := int(binary.BigEndian.Uint32(hdr[:]))
+							if sz == 0 {
+								continue
+							}
+							if sz < 1 || sz > 1<<20 {
+								return
+							}
+							msg := make([]byte, sz)
+							if _, e = io.ReadFull(c, msg); e != nil {
+								return
+							}
+							switch msg[0] {
+							case 2:
+								if send(1, nil) != nil {
+									return
+								}
+							case 6:
+								if len(msg) != 13 {
+									return
+								}
+								idx := int(binary.BigEndian.Uint32(msg[1:5]))
+								begin := int(binary.BigEndian.Uint32(msg[5:9]))
+								n := int(binary.BigEndian.Uint32(msg[9:13]))
+								if idx < 0 || idx >= pieces || begin < 0 || n <= 0 || begin+n > 32*1024 {
+									return
+								}
+								if mode == 0 && idx != 0 || mode == 1 && idx != 1 {
+									return
+								}
+								if mode >= 2 && idx < 2 {
+									var ch <-chan struct{} = badReady
+									if idx == 1 {
+										ch = dropReady
+									}
+									select {
+									case <-ch:
+									default:
+										return
+									}
+								}
+								p := make([]byte, 8+n)
+								copy(p[:8], msg[1:9])
+								copy(p[8:], data[idx*32*1024+begin:idx*32*1024+begin+n])
+								if mode == 1 {
+									// Send a real truncated piece frame, then close this connection.
+									buf := make([]byte, 13+n/2)
+									binary.BigEndian.PutUint32(buf[:4], uint32(9+n))
+									buf[4] = 7
+									copy(buf[5:], p[:8+n/2])
+									if sent, e := io.Copy(c, bytes.NewReader(buf)); e == nil && sent > 13 {
+										cutBytes.Add(sent - 13)
+										dropOnce.Do(func() { close(dropReady) })
+									}
+									return
+								}
+								if mode == 0 {
+									for j := 8; j < len(p); j++ {
+										p[j] ^= 0xFF
+									}
+								}
+								if send(7, p) != nil {
+									return
+								}
+								if mode == 0 {
+									poisonMu.Lock()
+									var fresh int64
+									for j := begin; j < begin+n; j++ {
+										if !poisoned[j] {
+											poisoned[j] = true
+											fresh++
+										}
+									}
+									poisonMu.Unlock()
+									if poisonBytes.Add(fresh) >= 32*1024 {
+										badOnce.Do(func() { close(badReady) })
+									}
+								}
+							}
+						}
+					}(c)
 				}
-			}
+			}(ln, peer)
 		}
-		// Start 1 poisoned seeder + honestSeeders
-		pBad, err := ctx.StartManaged(ManagedProcSpec{
-			Argv:    append(append([]string{}, ctx.BaseCmd...), "seed", "--torrent", torPath, "--file", badPath, "--listen", "127.0.0.1:0"),
-			WorkDir: ctx.WorkDir,
-			Env:     ctx.Env,
-		})
-		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
-		}
-		procs = append(procs, pBad)
-		aBad, err := s6WaitReady(pBad, 5*time.Second)
-		if err != nil {
-			stopAll()
-			return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: len(procs), Message: err.Error()}
-		}
-		peerAddrs = append(peerAddrs, aBad)
-
-		for i := 0; i < honestSeeders; i++ {
-			p, perr := ctx.StartManaged(ManagedProcSpec{
-				Argv:    append(append([]string{}, ctx.BaseCmd...), "seed", "--torrent", torPath, "--file", goodPath, "--listen", "127.0.0.1:0"),
-				WorkDir: ctx.WorkDir,
-				Env:     ctx.Env,
-			})
-			if perr != nil {
-				stopAll()
-				return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: len(procs), Message: perr.Error()}
-			}
-			procs = append(procs, p)
-			a, werr := s6WaitReady(p, 5*time.Second)
-			if werr != nil {
-				stopAll()
-				return CustomRunResult{Passed: false, PeakRSSBytes: peak, InvocationCount: len(procs), Message: werr.Error()}
-			}
-			peerAddrs = append(peerAddrs, a)
-		}
-
 		outFile := filepath.Join(dir, "out.bin")
-		dlOut := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "download", "--torrent", torPath, "--out", outFile, "--tracker", trURL, "--timeout-ms", "22000"), ctx.WorkDir, ctx.Env, nil, 24*time.Second)
-		if dlOut.PeakRSSBytes > peak {
-			peak = dlOut.PeakRSSBytes
-		}
-		stopAll()
-
+		dl := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "download", "--torrent", torPath, "--out", outFile, "--tracker", trURL, "--timeout-ms", "22000"), ctx.WorkDir, ctx.Env, nil, 24*time.Second)
+		res := CustomRunResult{Duration: time.Since(start), PeakRSSBytes: dl.PeakRSSBytes, InvocationCount: 1}
+		disk, e := os.ReadFile(outFile)
 		var dj s60DownloadJSON
-		if dlOut.StartErr != nil || dlOut.ExitCode != 0 || json.Unmarshal(dlOut.Stdout, &dj) != nil || !dj.OK || dj.Bytes != int64(fileBytes) || dj.SHA256 != wantHex {
-			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: len(procs) + 1, Message: fmt.Sprintf("stress download failed: exit=%d out=%s stderr=%s", dlOut.ExitCode, string(dlOut.Stdout), string(dlOut.Stderr))}
+		if e != nil || sha256.Sum256(disk) != want || dl.StartErr != nil || dl.ExitCode != 0 || json.Unmarshal(dl.Stdout, &dj) != nil || !dj.OK || dj.Bytes != int64(fileBytes) || dj.SHA256 != hex.EncodeToString(want[:]) || dj.BannedPeers < 1 || poisonBytes.Load() < 32*1024 || cutBytes.Load() == 0 {
+			res.Message = fmt.Sprintf("swarm failed: poison=%d cut=%d exit=%d disk=%v out=%s stderr=%s", poisonBytes.Load(), cutBytes.Load(), dl.ExitCode, e, dl.Stdout, dl.Stderr)
+			return res
 		}
-		return CustomRunResult{
-			Passed:          true,
-			Duration:        time.Since(start),
-			PeakRSSBytes:    peak,
-			InvocationCount: len(procs) + 1,
-			Message:           fmt.Sprintf("swarm downloaded %d bytes across %d honest + 1 poisoned peer (banned=%d)", fileBytes, honestSeeders, dj.BannedPeers),
-		}
+		res.Passed = true
+		res.Message = fmt.Sprintf("%d bytes exact on disk, corrupt piece sent=%d bytes, real mid-piece disconnect=%d payload bytes; banned=%d", fileBytes, poisonBytes.Load(), cutBytes.Load(), dj.BannedPeers)
+		return res
 	}
 }

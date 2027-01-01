@@ -369,8 +369,13 @@ func s81RunAdversarial(ctx CustomRunContext) CustomRunResult {
 				return err
 			}
 			time.Sleep(120 * time.Millisecond)
+			var statusBefore, messageBefore string
 			if err := sess.WaitGrid(func(lines []string, row, col int) bool {
-				return strings.Contains(lines[22], "NORMAL")
+				if len(lines) != 24 || !strings.Contains(lines[22], "NORMAL") || !strings.Contains(lines[22], "[+]") {
+					return false
+				}
+				statusBefore, messageBefore = strings.TrimSpace(lines[22]), strings.TrimSpace(lines[23])
+				return true
 			}, 3*time.Second); err != nil {
 				return err
 			}
@@ -379,7 +384,7 @@ func s81RunAdversarial(ctx CustomRunContext) CustomRunResult {
 				return err
 			}
 			if err := sess.WaitGrid(func(lines []string, row, col int) bool {
-				return strings.Contains(lines[23], "No write")
+				return s81DirtyWarning(lines, statusBefore, messageBefore)
 			}, 3*time.Second); err != nil {
 				return err
 			}
@@ -478,4 +483,21 @@ func s81MakeStress(numLines int) func(CustomRunContext) CustomRunResult {
 		}
 		return CustomRunResult{Passed: true, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1}
 	}
+}
+
+// :q must leave the modified buffer open and display a new warning. Neither
+// the wording nor the language of that warning is prescribed.
+func s81DirtyWarning(lines []string, previousStatus, previousMessage string) bool {
+	if len(lines) != 24 {
+		return false
+	}
+	status, message := strings.TrimSpace(lines[22]), strings.TrimSpace(lines[23])
+	if !strings.Contains(status, "NORMAL") || !strings.Contains(status, "[+]") || !strings.Contains(lines[1], "Xline2") {
+		return false
+	}
+	// A partial redraw or the command being echoed is not a warning.
+	if message == ":" || message == ":q" {
+		return false
+	}
+	return (message != "" && message != previousMessage) || (status != previousStatus && strings.Contains(status, previousStatus) && strings.TrimSpace(strings.Replace(status, previousStatus, "", 1)) != "")
 }

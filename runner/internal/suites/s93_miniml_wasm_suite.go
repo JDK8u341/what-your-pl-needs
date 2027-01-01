@@ -2,132 +2,244 @@ package suites
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// s93ValidateWasmBinary is a self-contained pure-Go Wasm 1.0 binary validator (magic, version, canonical ULEB128 sections, max_pages <= 64).
-func s93ValidateWasmBinary(data []byte) error {
-	if len(data) < 8 || !bytes.Equal(data[:8], []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00}) {
-		return fmt.Errorf("invalid wasm 1.0 magic/version")
-	}
-	readU32 := func(pos *int) (uint32, error) {
-		var val uint32
-		var shift uint
-		start := *pos
-		for {
-			if *pos >= len(data) || *pos-start >= 5 {
-				return 0, fmt.Errorf("truncated/overlong uleb128 at %d", start)
-			}
-			b := data[*pos]
-			*pos++
-			if b < 0x80 && *pos-start > 1 && b == 0 {
-				return 0, fmt.Errorf("overlong uleb128 at %d", start)
-			}
-			val |= uint32(b&0x7f) << shift
-			if (b & 0x80) == 0 {
-				return val, nil
-			}
-			shift += 7
-		}
-	}
-
-	pos := 8
-	lastNonCustom := byte(0)
-	funcCount := -1
-	codeCount := -1
-	for pos < len(data) {
-		secID := data[pos]
-		pos++
-		if secID > 11 {
-			return fmt.Errorf("invalid wasm section id %d", secID)
-		}
-		if secID != 0 {
-			if secID <= lastNonCustom {
-				return fmt.Errorf("out-of-order wasm section %d after %d", secID, lastNonCustom)
-			}
-			lastNonCustom = secID
-		}
-		secLen, err := readU32(&pos)
-		if err != nil {
-			return err
-		}
-		if pos+int(secLen) > len(data) {
-			return fmt.Errorf("section %d overflows binary length", secID)
-		}
-		secEnd := pos + int(secLen)
-		sp := pos
-		switch secID {
-		case 3:
-			cnt, err := readU32(&sp)
-			if err != nil {
-				return err
-			}
-			funcCount = int(cnt)
-		case 5:
-			cnt, err := readU32(&sp)
-			if err != nil {
-				return err
-			}
-			for i := 0; i < int(cnt); i++ {
-				if sp >= secEnd {
-					return fmt.Errorf("truncated memory section")
-				}
-				flags := data[sp]
-				sp++
-				minPages, err := readU32(&sp)
-				if err != nil {
-					return err
-				}
-				if minPages > 64 {
-					return fmt.Errorf("memory min_pages=%d exceeds 4MiB (64 pages)", minPages)
-				}
-				if flags&0x01 != 0 {
-					maxPages, err := readU32(&sp)
-					if err != nil {
-						return err
-					}
-					if maxPages > 64 {
-						return fmt.Errorf("memory max_pages=%d exceeds 4MiB (64 pages)", maxPages)
-					}
-				}
-			}
-		case 10:
-			cnt, err := readU32(&sp)
-			if err != nil {
-				return err
-			}
-			codeCount = int(cnt)
-			for i := 0; i < int(cnt); i++ {
-				bLen, err := readU32(&sp)
-				if err != nil {
-					return err
-				}
-				if sp+int(bLen) > secEnd || bLen == 0 {
-					return fmt.Errorf("invalid code body %d bounds", i)
-				}
-				if data[sp+int(bLen)-1] != 0x0b {
-					return fmt.Errorf("code body %d missing end opcode 0x0b", i)
-				}
-				sp += int(bLen)
-			}
-			if sp != secEnd {
-				return fmt.Errorf("trailing bytes in code section")
-			}
-		}
-		pos = secEnd
-	}
-	if funcCount != codeCount {
-		return fmt.Errorf("func section count %d != code section count %d", funcCount, codeCount)
-	}
-	_ = binary.LittleEndian
-	return nil
+// The offline oracle checks the binary envelope, code/body boundaries,
+// declared memory cap, and exact exported numeric entry ABI. This is not a
+// claim that these checks alone implement the full Wasm type validator.
+type s93Reader struct {
+	b []byte
+	p int
 }
 
+func (r *s93Reader) u() (uint32, error) {
+	var n uint32
+	for i := 0; i < 5; i++ {
+		if r.p >= len(r.b) {
+			return 0, fmt.Errorf("truncated Wasm u32")
+		}
+		x := r.b[r.p]
+		r.p++
+		if i == 4 && x&0xf0 != 0 {
+			return 0, fmt.Errorf("invalid u32 padding/length")
+		}
+		n |= uint32(x&127) << uint(7*i)
+		if x&128 == 0 {
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("invalid Wasm u32")
+}
+func (r *s93Reader) take(n uint32) ([]byte, error) {
+	if uint64(n) > uint64(len(r.b)-r.p) {
+		return nil, fmt.Errorf("Wasm section/vector exceeds available bytes")
+	}
+	v := r.b[r.p : r.p+int(n)]
+	r.p += int(n)
+	return v, nil
+}
+func (r *s93Reader) vec() ([]byte, error) {
+	n, e := r.u()
+	if e != nil {
+		return nil, e
+	}
+	return r.take(n)
+}
+func (r *s93Reader) octet() (byte, error) {
+	b, e := r.take(1)
+	if e != nil {
+		return 0, e
+	}
+	return b[0], nil
+}
+func (r *s93Reader) limits(memory bool) error {
+	flag, e := r.octet()
+	if e != nil || flag > 1 {
+		return fmt.Errorf("invalid limits")
+	}
+	min, e := r.u()
+	if e != nil {
+		return e
+	}
+	if flag == 0 {
+		if memory {
+			return fmt.Errorf("declared memory lacks the required 64-page upper bound")
+		}
+		return nil
+	}
+	max, e := r.u()
+	if e != nil || max < min || memory && max > 64 {
+		return fmt.Errorf("invalid min/max (%d,%d) or 64-page (4 MiB) limit", min, max)
+	}
+	return nil
+}
+func s93WasmCodeSize(data []byte) (int, error) {
+	if len(data) < 8 || !bytes.Equal(data[:8], []byte{0, 97, 115, 109, 1, 0, 0, 0}) {
+		return 0, fmt.Errorf("invalid Wasm magic/version")
+	}
+	type sig struct{ params, results []byte }
+	var types []sig
+	var funcs []uint32
+	var last byte
+	var nDef, nBodies int
+	entry := -1
+	codesize := -1
+	mainSeen := false
+	r := s93Reader{b: data, p: 8}
+	for r.p < len(r.b) {
+		id, e := r.octet()
+		if e != nil {
+			return 0, e
+		}
+		if id > 11 || id != 0 && id <= last {
+			return 0, fmt.Errorf("out-of-order/invalid section %d", id)
+		}
+		if id != 0 {
+			last = id
+		}
+		section, e := r.vec()
+		if e != nil {
+			return 0, e
+		}
+		sr := s93Reader{b: section}
+		switch id {
+		case 1, 2, 3, 5, 7, 10:
+		default:
+			continue
+		}
+		count, e := sr.u()
+		if e != nil || uint64(count) > uint64(len(section)) {
+			return 0, fmt.Errorf("invalid section %d count", id)
+		}
+		for i := uint32(0); i < count; i++ {
+			switch id {
+			case 1:
+				f, e := sr.octet()
+				if e != nil || f != 0x60 {
+					return 0, fmt.Errorf("invalid function type")
+				}
+				par, e := sr.vec()
+				if e != nil {
+					return 0, e
+				}
+				ret, e := sr.vec()
+				if e != nil {
+					return 0, e
+				}
+				types = append(types, sig{par, ret})
+			case 2:
+				if _, e = sr.vec(); e != nil {
+					return 0, e
+				}
+				if _, e = sr.vec(); e != nil {
+					return 0, e
+				}
+				k, e := sr.octet()
+				if e != nil {
+					return 0, e
+				}
+				switch k {
+				case 0:
+					t, e := sr.u()
+					if e != nil {
+						return 0, e
+					}
+					funcs = append(funcs, t)
+				case 1:
+					if _, e = sr.octet(); e != nil {
+						return 0, e
+					}
+					if e = sr.limits(false); e != nil {
+						return 0, e
+					}
+				case 2:
+					if e = sr.limits(true); e != nil {
+						return 0, e
+					}
+				case 3:
+					if _, e = sr.take(2); e != nil {
+						return 0, e
+					}
+				default:
+					return 0, fmt.Errorf("invalid import kind")
+				}
+			case 3:
+				t, e := sr.u()
+				if e != nil {
+					return 0, e
+				}
+				funcs = append(funcs, t)
+				nDef++
+			case 5:
+				if e = sr.limits(true); e != nil {
+					return 0, e
+				}
+			case 7:
+				name, e := sr.vec()
+				if e != nil {
+					return 0, e
+				}
+				k, e := sr.octet()
+				if e != nil {
+					return 0, e
+				}
+				idx, e := sr.u()
+				if e != nil {
+					return 0, e
+				}
+				if string(name) == "main" {
+					if k != 0 || mainSeen {
+						return 0, fmt.Errorf("invalid/duplicate main export")
+					}
+					entry = int(idx)
+					mainSeen = true
+				}
+			case 10:
+				body, e := sr.vec()
+				if e != nil || len(body) == 0 || body[len(body)-1] != 0x0b {
+					return 0, fmt.Errorf("invalid function body %d boundary/end", i)
+				}
+				nBodies++
+			}
+		}
+		if id == 10 {
+			codesize = len(section)
+		}
+		if sr.p != len(section) {
+			return 0, fmt.Errorf("trailing bytes in section %d", id)
+		}
+	}
+	if nBodies != nDef || codesize < 0 || entry < 0 || entry >= len(funcs) || uint64(funcs[entry]) >= uint64(len(types)) {
+		return 0, fmt.Errorf("missing/invalid numeric main or function/code counts")
+	}
+	t := types[funcs[entry]]
+	if len(t.params) != 0 || !bytes.Equal(t.results, []byte{0x7e}) {
+		return 0, fmt.Errorf("numeric main must have type () -> i64")
+	}
+	return codesize, nil
+}
+func s93ValidateWasmBinary(data []byte) error { _, e := s93WasmCodeSize(data); return e }
+
+// Node is an optional independent ISA implementation, not a build dependency.
+// Its process cost belongs to the oracle; never charge its RSS to the SUT.
+func s93Independent(ctx CustomRunContext, dir, path, want string) (string, error) {
+	node, e := exec.LookPath("node")
+	if e != nil {
+		return "Node unavailable: checked Wasm structure, declared memory and main ABI; emitted artifact not independently executed", nil
+	}
+	const code = `const fs=require('fs');(async()=>{const m=new WebAssembly.Module(fs.readFileSync(process.argv[1]));const i=await WebAssembly.instantiate(m,{wasi_snapshot_preview1:{fd_write:()=>{throw Error('unexpected fd_write in numeric program')},proc_exit:()=>{throw Error('unexpected proc_exit in numeric program')}}});const v=i.exports.main();if(typeof v!=='bigint'||v.toString()!==process.argv[2])throw Error('main returned '+String(v)+' instead of '+process.argv[2]);process.stdout.write('OK')})().catch(e=>{console.error(e.message);process.exitCode=1})`
+	o := ctx.RunProcess([]string{node, "-e", code, path, want}, dir, nil, nil, s7CtxRemaining(ctx, 10*time.Second))
+	if o.ExitCode != 0 || string(o.Stdout) != "OK" {
+		return "", fmt.Errorf("independent WebAssembly execution failed: %s (exit %d)", o.Stderr, o.ExitCode)
+	}
+	return "Independently validated and executed emitted Wasm main in Node", nil
+}
 func s93GCStressSource(n int) string {
 	return fmt.Sprintf(`type box = Box of (int * int * int * int * int * int * int) | Empty
 let rec loop i acc =
@@ -167,10 +279,14 @@ func s93MakeStress(n int) func(CustomRunContext) CustomRunResult {
 		peak := s7MaxU64(cOut.PeakRSSBytes, rOut.PeakRSSBytes)
 		dur := cOut.Duration + rOut.Duration
 		want := fmt.Sprintf("%d", n)
-		if rOut.ExitCode != 0 || !strings.Contains(string(rOut.Stdout), want) {
+		if rOut.ExitCode != 0 || strings.TrimSpace(string(rOut.Stdout)) != want {
 			return s8Fail(fmt.Sprintf("gc stress expected %s, got exit=%d stdout=%q", want, rOut.ExitCode, string(rOut.Stdout)), 2, peak, dur, rOut)
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
+		note, e := s93Independent(ctx, dir, wasmPath, want)
+		if e != nil {
+			return s8Fail(e.Error(), 2, peak, dur, rOut)
+		}
+		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: note, Notes: []string{note}}
 	}
 }
 
@@ -214,7 +330,7 @@ let main = sum t
 				rOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "run", "-O1", mlPath)
 				peak := s7MaxU64(cOut.PeakRSSBytes, rOut.PeakRSSBytes)
 				dur := cOut.Duration + rOut.Duration
-				if rOut.ExitCode != 0 || !strings.Contains(string(rOut.Stdout), "55") {
+				if rOut.ExitCode != 0 || strings.TrimSpace(string(rOut.Stdout)) != "55" {
 					return s8Fail(fmt.Sprintf("expected 55, got exit=%d stdout=%q", rOut.ExitCode, string(rOut.Stdout)), 2, peak, dur, rOut)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
@@ -255,13 +371,18 @@ let main = (sum_to 200000 0) + (c2 - 129)
 				if err := s93ValidateWasmBinary(b1); err != nil {
 					return s8Fail(err.Error(), 2, o1.PeakRSSBytes, o1.Duration, o1)
 				}
-				if len(b1) >= len(b0) {
-					return s8Fail(fmt.Sprintf("expected -O1 size (%d) < -O0 size (%d)", len(b1), len(b0)), 2, o1.PeakRSSBytes, o1.Duration, o1)
+				z0, e0 := s93WasmCodeSize(b0)
+				z1, e1 := s93WasmCodeSize(b1)
+				if e0 != nil || e1 != nil {
+					return s8Fail(fmt.Sprintf("invalid compiled artifact: O0=%v O1=%v", e0, e1), 2, s7MaxU64(o0.PeakRSSBytes, o1.PeakRSSBytes), o0.Duration+o1.Duration, o1)
+				}
+				if z1 >= z0 {
+					return s8Fail(fmt.Sprintf("expected -O1 size (%d) < -O0 size (%d)", z1, z0), 2, o1.PeakRSSBytes, o1.Duration, o1)
 				}
 				rOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 15*time.Second), "run", "-O1", mlPath)
 				peak := s7MaxU64(s7MaxU64(o0.PeakRSSBytes, o1.PeakRSSBytes), rOut.PeakRSSBytes)
 				dur := o0.Duration + o1.Duration + rOut.Duration
-				if rOut.ExitCode != 0 || !strings.Contains(string(rOut.Stdout), "200000") {
+				if rOut.ExitCode != 0 || strings.TrimSpace(string(rOut.Stdout)) != "200000" {
 					return s8Fail(fmt.Sprintf("TCO expected 200000, got exit=%d out=%q", rOut.ExitCode, string(rOut.Stdout)), 3, peak, dur, rOut)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 3, Message: "ok"}
@@ -275,10 +396,10 @@ let main = (sum_to 200000 0) + (c2 - 129)
 			CustomRun:   s93MakeStress(100_000),
 		},
 		{
-			Name:        "stress_miniml_wasm_100k_gc",
+			Name:        "stress_4mb_gc_100k_objects",
 			Category:    CategoryStress,
 			Description: "100,000 vs 10,000 GC-reclaimed allocations in 4 MiB Wasm linear memory",
-			Timeout:     45 * time.Second,
+			Timeout:     60 * time.Second,
 			CustomRun:   s93MakeStress(100_000),
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 48 * mib64,

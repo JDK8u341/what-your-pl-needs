@@ -527,8 +527,13 @@ func buildCases38DepGraph() []TestCase {
 						Node     string   `json:"node"`
 						Impacted []string `json:"impacted"`
 					}
-					if err := json.Unmarshal(impRes.Stdout, &imp); err != nil || imp.Node != "n00000" || len(imp.Impacted) != 19_999 || imp.Impacted[0] != "n00001" || imp.Impacted[19_998] != "n19999" {
+					if err := json.Unmarshal(impRes.Stdout, &imp); err != nil || imp.Node != "n00000" || len(imp.Impacted) != 19_999 {
 						return oracle.Result{Passed: false, Message: fmt.Sprintf("impact 20k mismatch: err=%v node=%q len=%d", err, imp.Node, len(imp.Impacted))}
+					}
+					for i, node := range imp.Impacted {
+						if node != fmt.Sprintf("n%05d", i+1) {
+							return oracle.Result{Message: fmt.Sprintf("wrong impacted node at %d: %s", i, node)}
+						}
 					}
 					cpRes, err := act.Invoke([]string{"critical-path", "chain20k.json"}, nil)
 					if err != nil || cpRes.ExitCode != 0 {
@@ -557,7 +562,7 @@ func buildCases38DepGraph() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"scc", "graph.json"},
 					SmallFixtures: []FixtureFile{{RelPath: "graph.json", Content: sparse2k}},
-					SmallTimeout:  15 * time.Second,
+					SmallTimeout:  30 * time.Second,
 					SmallOracle:   verifySparseSuite(2_000, sparse2kWeight),
 					MaxRatio:      25.0,
 				},

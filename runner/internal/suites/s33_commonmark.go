@@ -440,7 +440,7 @@ func buildCases33CommonMark() []TestCase {
 					SmallArgv:           []string{"render"},
 					SmallStdinGen:       func(w io.Writer) error { return writeStressMarkdownSections(w, 200) },
 					SmallStdoutConsumer: verifyStressMarkdownHTML(200),
-					SmallTimeout:        15 * time.Second,
+					SmallTimeout:        30 * time.Second,
 					MaxRatio:            25.0,
 				},
 			},

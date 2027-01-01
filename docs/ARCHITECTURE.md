@@ -265,7 +265,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 - [ ] **单调宿主层**：声明的 `L0–L6` 不超过所属阶段上限，且采用君子协定表述（零反作弊说教）。
 - [ ] **精确跨平台 CLI 契约**：明确子命令、参数、换行语义、退出码与 Oracle 类型，兼容 Windows / Linux / macOS。
 - [ ] **附范式无关伪代码**：非平凡算法与状态机提供清晰无范式绑定的伪代码。
-- [ ] **完整两道门禁矩阵**：写清 `smoke`/`conformance`/`adversarial` 与 `stress`（`M_working`、`rho_max`、`N`/`10N`）参数。
+- [ ] **完整两道门禁矩阵**：写清 `smoke`/`conformance`/`adversarial` 与 `stress`（`M_working`、`rho_max`、`N`/`10N`）参数。 Gate 2 每一行的 Case ID 必须与注册的实际用例名完全一致，注明工作 RSS（MiB）、缩放比和硬超时（不设上限的字段不应被 Runner 隐式添加）。`go test ./internal/suites -run TestPublishedStressBoundsAll100` 自动阻止这类数值及用例 ID 的漂移；具体负载和输出语义仍须独立验证。
 - [ ] **净室参考实现同步验证**：每道新落地挑战均在 `reference/go/` 下有净室参考实现（仅复用更早期 `#01..#(N-1)` 沉淀的内部包）并通过 `wypn` 两道门禁。
 
 ---

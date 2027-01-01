@@ -80,7 +80,7 @@ cd ..
 
 ### 3. 在净室 Go 参考实现上运行全部 100 题（`#01–#100`）
 
-完整验收需要启用 cgo、可用的 C 工具链（供原生夹具与 #90 FFI 使用），并允许本地子进程、回环网络和文件系统操作。`Passed`、`Progress` 以本次报告为准；`--skip-stress` 只运行 Gate 1，不计入完整通过数。
+完整验收需要启用 cgo、可用的 C 工具链（供原生夹具与 #90 FFI 使用），并允许本地子进程、回环网络和文件系统操作。 #100 浸泡测试必须能实时采样被测进程的 RSS 与描述符/句柄；目前 Linux、Windows 有对应采样实现，macOS 可以构建 runner，但 #100 在缺测量时不能宣称完整通过。`Passed`、`Progress` 以本次报告为准；`--skip-stress` 只运行 Gate 1，不计入完整通过数。
 
 ```bash
 ./wypn run --config reference/go/wypn.toml --only 1-100 --report report.json
@@ -156,6 +156,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 
 - 架构设计、宿主边界、15 类压力与评测契约：[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)
 - 完整 100 题总目录、里程碑与标准库复用 DAG：[docs/CATALOG.md](./docs/CATALOG.md)
+- SPEC 与 Runner 一致性审计及验收边界：[docs/SPEC_RUNNER_AUDIT.md](./docs/SPEC_RUNNER_AUDIT.md)
 - Stage 1 逐题精确规格书（`#01–#10`，`coreio`..`tapx`）：
   - [`#01 mininl`](./challenges/01-mininl/SPEC.md) · [`#02 utf8check`](./challenges/02-utf8check/SPEC.md) · [`#03 envsubst`](./challenges/03-envsubst/SPEC.md) · [`#04 headtail`](./challenges/04-headtail/SPEC.md) · [`#05 freqcount`](./challenges/05-freqcount/SPEC.md)
   - [`#06 multisort`](./challenges/06-multisort/SPEC.md) · [`#07 pathutil`](./challenges/07-pathutil/SPEC.md) · [`#08 csvkit`](./challenges/08-csvkit/SPEC.md) · [`#09 statcalc`](./challenges/09-statcalc/SPEC.md) · [`#10 tap-check`](./challenges/10-tap-check/SPEC.md)

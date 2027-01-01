@@ -170,8 +170,10 @@ c7 =   b4 & 0x1F
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stream_16mb` | 16 MiB raw binary stream (`0x00..0xFF`) through `encode --alg base64` AND `decode --alg base64` | Exact output hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-02`, `DP-06` (streaming bounded RAM) |
-| `stress_scaling` | $N = 1\text{ MiB}$ vs $10N = 10\text{ MiB}$ binary `base32` encode & `base64` decode | `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-05` |
+| `stress_stream_16mb_encode` | 16 MiB raw binary stream through base64 encode | Exact output hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-02`, `DP-06` (streaming bounded RAM) |
+| `stress_stream_16mb_decode` | Base64 stream decoding to 16 MiB raw binary | Exact output hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-02`, `DP-06` (streaming bounded RAM) |
+| `stress_scaling_base32` | N=1 MiB vs 10N=10 MiB binary base32 encode | `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-05` |
+| `stress_scaling_base64_decode` | Decode N=1 MiB vs 10N=10 MiB raw payload from base64 | `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-05` |
 
 ---
 

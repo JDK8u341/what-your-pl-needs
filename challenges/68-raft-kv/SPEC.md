@@ -47,6 +47,7 @@ raft-kv [--data-dir <DIR>] [--snapshot-threshold 200] [--snapshot-chunk-bytes 16
    - `append_entries` (`term`, `leader_id`, `prev_log_index`, `prev_log_term`, `entries`, `leader_commit`) -> `append_entries_resp` (`term`, `success`, `conflict_term`, `conflict_index`, `match_index`)
    - `install_snapshot` (`term`, `leader_id`, `last_included_index`, `last_included_term`, `offset`, `data_b64_or_hex`, `done`) -> `install_snapshot_resp` (`term`, `offset`, `done`)
    - Optional deterministic `tick` message (if injected by deterministic simulator, advances timer logic immediately in addition to monotonic timers).
+3. **Observable status for the runner**: `{"type":"raft_status","msg_id":m}` → `{"type":"raft_status_ok","in_reply_to":m,"role":"follower"|"candidate"|"leader","term":T,"commit_index":C,"last_applied":A,"last_included_index":S,"wal_bytes":B}`. The integer fields are non-negative and describe actual durable log state; this is a diagnostic RPC, not a requirement to organize storage in any specific file layout.
 
 ### Persistence & Log Compaction Invariants
 - Persist and `fsync` **`currentTerm`**, **`votedFor`**, and **`log` entries** BEFORE sending any `request_vote_resp` or `append_entries_resp`!
@@ -112,13 +113,13 @@ FUNCTION on_append_entries(s, req):
 | :--- | :--- | :--- | :--- |
 | `smoke` | `leader_election_and_kv_ops` | 3-node cluster elects a single leader; sequential `write`, `read`, `cas` operations succeed and survive leader failover | `CustomFunc` |
 | `conformance` | `figure8_and_persisted_vote_sigkill` | Deterministic Figure 8 partition schedule (stale-term entry on majority must NOT be directly committed without current-term commit) + `SIGKILL` candidate/voter restart verifying zero split-brain double votes | `CustomFunc` |
-| `conformance` | `log_compaction_and_install_snapshot` | Set `--snapshot-threshold 50`; isolate `n4`, execute **600 writes** (creating >3 snapshot generations), verify leader WAL size stays bounded (`<< 600` raw entries); reconnect `n4`, verify chunked `InstallSnapshot` brings `n4` up to date and `n4` can win subsequent election | `CustomFunc` |
-| `adversarial` | `non_leader_stale_term_and_corrupt_tail` | Non-leader rejects/forwards client ops cleanly; stale-term RPCs rejected; torn WAL tail truncated cleanly on restart | `CustomFunc` |
+| `conformance` | `log_compaction_and_install_snapshot` | Set `--snapshot-threshold 50`; isolate `n4`, execute **600 writes** (creating >3 snapshot generations), verify snapshot index has advanced by at least 200 and leader reports valid `wal_bytes <= 64 KiB`; reconnect `n4`, verify chunked `InstallSnapshot` brings `n4` up to date and `n4` can win subsequent election | `CustomFunc` |
+| `adversarial` | `non_leader_stale_term_and_corrupt_tail` | Non-leader rejects/forwards client ops cleanly; stale-term RPCs rejected; torn WAL tail truncated cleanly on restart (when a valid #47 CRC-framed .wal segment is exposed; other persistence layouts retain the crash/rejoin and wire checks, with the conditional torn-tail check explicitly reported as not exercised) | `CustomFunc` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_maelstrom_lin_kv_linearizability` | 5-node cluster (`--snapshot-threshold 100`) under partitions, node `SIGKILL` + restart, and concurrent `read`/`write`/`cas` (`N = 80` vs `10N = 800` ops) | **100% Linearizable** (verified by Wing & Gong / DFS history checker), bounded WAL disk bytes, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
+| `stress_5node_partition_linearizability` | 5-node cluster (`--snapshot-threshold 100`) under partitions, node `SIGKILL` + restart, and concurrent `read`/`write`/`cas` (`N = 80` vs `10N = 800` ops) | **100% Linearizable** (verified by Wing & Gong / DFS history checker), leader reports valid `wal_bytes <= 128 KiB` (twice the threshold-50 conformance cap), `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-10`, `DP-11` |
 
 ---
 

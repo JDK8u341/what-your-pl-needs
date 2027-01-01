@@ -143,7 +143,7 @@ FUNCTION supervise_once(cmd, args, timeout_ms, grace_ms) -> AttemptResult:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_dual_pipe_10mb_streams` | Child writes `N=1 MB` vs `10N=10 MB` interleaved across `stderr` and `stdout` in 32 KB bursts | Exact `stdout_sha256` & `stderr_sha256`, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-07`, `DP-09` |
+| `stress_dual_pipe_10mb_streams` | Child writes `N=1 MiB` vs `10N=10 MiB` interleaved across `stderr` and `stdout` in 32 KB bursts | Exact `stdout_sha256` & `stderr_sha256`, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-07`, `DP-09` |
 
 ---
 

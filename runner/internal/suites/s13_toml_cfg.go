@@ -317,18 +317,20 @@ tags = ["v2"]
 					Active struct{ Type, Value string } `json:"active"`
 				} `json:"items"`
 			}
-			if err := json.NewDecoder(r).Decode(&doc); err != nil {
+			d := json.NewDecoder(r)
+			if err := d.Decode(&doc); err != nil {
 				return fmt.Errorf("decode JSON failed: %w", err)
 			}
 			if len(doc.Items) != n {
 				return fmt.Errorf("items len = %d, want %d", len(doc.Items), n)
 			}
-			last := doc.Items[n-1]
-			if last.Meta.ID.Type != "integer" || last.Meta.ID.Value != strconv.Itoa(n-1) {
-				return fmt.Errorf("last item id = %+v, want %d", last.Meta.ID, n-1)
+			for i, it := range doc.Items {
+				if it.Meta.ID.Type != "integer" || it.Meta.ID.Value != strconv.Itoa(i) || it.Meta.Tag.Type != "string" || it.Meta.Tag.Value != fmt.Sprintf("tag_%05d", i) || it.Active.Type != "bool" || it.Active.Value != "true" {
+					return fmt.Errorf("bad tagged item %d", i)
+				}
 			}
-			if last.Active.Type != "bool" || last.Active.Value != "true" {
-				return fmt.Errorf("last item active = %+v", last.Active)
+			if err := d.Decode(new(any)); err != io.EOF {
+				return fmt.Errorf("trailing TOML-to-JSON output")
 			}
 			return nil
 		}

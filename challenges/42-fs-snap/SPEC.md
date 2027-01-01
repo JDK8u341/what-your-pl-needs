@@ -167,7 +167,7 @@ FUNCTION diff_snapshots(old_snap, new_snap) -> DiffReport:
 | `conformance` | `cross_dir_rename_pairing` | Moves multiple files across directories (including duplicate-content files) and verifies deterministic 1-to-1 `renamed` pairing in `diff` | `CanonicalJSON` |
 | `conformance` | `same_second_same_len_tamper` | Rewrites a file in-place with identical byte length and identical `mtime_ns`: `--base` fast-path keeps cached hash, whereas `--verify-hashes` and `verify` detect the modification and update/flag `merkle_root` | `AllOf` (`CanonicalJSON` + `ExitCode`) |
 | `adversarial` | `one_bit_corruption_verify_fail` | Flips 1 bit in a tree file and deletes another; `verify` exits `1`, emits exact mismatch reasons/paths sorted ASC, and reports `ok: false` | `AllOf` (`ExitCode(1)` + `CanonicalJSON` + `NonEmptyStderr`) |
-| `adversarial` | `invalid_snap_and_cli_errors` | Corrupted snapshot JSON or missing `--dir` → exit `1`; invalid subcommand or missing `--old`/`--new` → exit `2` | `ExitAndNonEmptyStderr` |
+| `adversarial` | `invalid_snap_and_cli_errors` | Corrupted snapshot JSON or a nonexistent input directory → exit `1`; invalid subcommand or omitted required `--dir`/`--old`/`--new` flag → exit `2` | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |

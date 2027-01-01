@@ -25,59 +25,61 @@ func s54RESPServer() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-02", "DP-08", "DP-09", "DP-11"},
 		Reuses:          []int{4, 5, 12, 20, 47},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "resp2_resp3_core_commands",
-				Category:    "smoke",
-				Description: "Execute PING, ECHO, GET/SET/DEL/INCR/DECR, LPUSH/RPOP/LLEN, HSET/HGET/HDEL, HELLO 3, INFO",
-				Timeout:     10 * time.Second,
-				CustomRun:   s54RunCoreCommands,
-			},
-			{
-				Name:        "binary_safe_bulk_and_1k_pipeline",
-				Category:    "conformance",
-				Description: "Handle NUL/CRLF binary bulk payloads and 1000-command TCP pipeline strictly in order",
-				Timeout:     10 * time.Second,
-				CustomRun:   s54RunBinaryAndPipeline,
-			},
-			{
-				Name:        "multi_exec_discard_and_ttl",
-				Category:    "conformance",
-				Description: "Verify MULTI/EXEC/DISCARD transactions and PX/PTTL/active expiration",
-				Timeout:     10 * time.Second,
-				CustomRun:   s54RunMultiAndTTL,
-			},
-			{
-				Name:        "20_clients_concurrent_incr_and_sigkill_aof",
-				Category:    "conformance",
-				Description: "20 concurrent clients INCR with fsync=always, kill process, and recover exact AOF state",
-				Timeout:     15 * time.Second,
-				CustomRun:   s54RunConcurrentAOFRecovery,
-			},
-			{
-				Name:        "malformed_resp_and_ttl_no_stall",
-				Category:    "adversarial",
-				Description: "Reject malformed RESP frames cleanly and prevent event-loop stalls during mass TTL expiry",
-				Timeout:     10 * time.Second,
-				CustomRun:   s54RunAdversarial,
-			},
-			{
-				Name:               "stress_pipeline_20k_ops_and_ttl",
-				Category:           "stress",
-				Description:        "20k pipelined SET/GET/INCR/LPUSH/HSET operations with active TTL eviction",
-				Timeout:            25 * time.Second,
-				MaxWorkingRSSBytes: 48 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 48 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s54RunStressScaled(2000),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "resp2_resp3_core_commands",
+					Category:    "smoke",
+					Description: "Execute PING, ECHO, GET/SET/DEL/INCR/DECR, LPUSH/RPOP/LLEN, HSET/HGET/HDEL, HELLO 3, INFO",
+					Timeout:     10 * time.Second,
+					CustomRun:   s54RunCoreCommands,
 				},
-				CustomRun: s54RunStressScaled(20000),
-			},
-		} },
+				{
+					Name:        "binary_safe_bulk_and_1k_pipeline",
+					Category:    "conformance",
+					Description: "Handle NUL/CRLF binary bulk payloads and 1000-command TCP pipeline strictly in order",
+					Timeout:     10 * time.Second,
+					CustomRun:   s54RunBinaryAndPipeline,
+				},
+				{
+					Name:        "multi_exec_discard_and_ttl",
+					Category:    "conformance",
+					Description: "Verify MULTI/EXEC/DISCARD transactions and PX/PTTL/active expiration",
+					Timeout:     10 * time.Second,
+					CustomRun:   s54RunMultiAndTTL,
+				},
+				{
+					Name:        "20_clients_concurrent_incr_and_sigkill_aof",
+					Category:    "conformance",
+					Description: "20 concurrent clients INCR with fsync=always, kill process, and recover exact AOF state",
+					Timeout:     15 * time.Second,
+					CustomRun:   s54RunConcurrentAOFRecovery,
+				},
+				{
+					Name:        "malformed_resp_and_ttl_no_stall",
+					Category:    "adversarial",
+					Description: "Reject malformed RESP frames cleanly and prevent event-loop stalls during mass TTL expiry",
+					Timeout:     10 * time.Second,
+					CustomRun:   s54RunAdversarial,
+				},
+				{
+					Name:               "stress_pipeline_20k_ops_and_ttl",
+					Category:           "stress",
+					Description:        "20k pipelined SET/GET/INCR/LPUSH/HSET operations with active TTL eviction",
+					Timeout:            30 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 48 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s54RunStressScaled(2000),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s54RunStressScaled(20000),
+				},
+			}
+		},
 	}
 }
 
@@ -611,7 +613,7 @@ func s54RunStressScaled(totalOps int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
 		}
 
-		const workers = 4
+		const workers = 10
 		opsPerWorker := totalOps / workers
 		var failed atomic.Int64
 		var wg sync.WaitGroup
@@ -640,14 +642,12 @@ func s54RunStressScaled(totalOps int) func(CustomRunContext) CustomRunResult {
 					for i := 0; i < n; i++ {
 						idx := off + i
 						switch idx % 4 {
-						case 0:
-							reqBuf.Write(s54EncodeCmdStr("SET", fmt.Sprintf("k:%d:%d", wid, idx%256), "payload", "PX", "500"))
-						case 1:
-							reqBuf.Write(s54EncodeCmdStr("INCR", fmt.Sprintf("c:%d", wid)))
+						case 0, 1:
+							reqBuf.Write(s54EncodeCmdStr("SET", fmt.Sprintf("k:%d:%d", wid, idx), fmt.Sprintf("v:%d:%d", wid, idx), "PX", "300000"))
 						case 2:
-							reqBuf.Write(s54EncodeCmdStr("LPUSH", fmt.Sprintf("l:%d", wid), "item"))
-						default:
-							reqBuf.Write(s54EncodeCmdStr("HSET", fmt.Sprintf("h:%d", wid), "f", "v"))
+							reqBuf.Write(s54EncodeCmdStr("INCR", fmt.Sprintf("c:%d", wid)))
+						case 3:
+							reqBuf.Write(s54EncodeCmdStr("GET", fmt.Sprintf("k:%d:%d", wid, idx-2)))
 						}
 					}
 					if _, werr := c.Write(reqBuf.Bytes()); werr != nil {
@@ -655,12 +655,49 @@ func s54RunStressScaled(totalOps int) func(CustomRunContext) CustomRunResult {
 						return
 					}
 					for i := 0; i < n; i++ {
-						if _, rerr := s54ReadVal(br); rerr != nil {
+						idx := off + i
+						v, rerr := s54ReadVal(br)
+						if rerr != nil || !s54MatchesReply(wid, idx, v) {
 							failed.Add(1)
 							return
 						}
 					}
 				}
+				// Read back every TTL key and the final counter after pipelining.
+				keys := make([]int, 0, opsPerWorker/2)
+				for i := 0; i < opsPerWorker; i++ {
+					if i%4 <= 1 {
+						keys = append(keys, i)
+					}
+				}
+				for i := 0; i < len(keys); i += 100 {
+					end := min(i+100, len(keys))
+					var req bytes.Buffer
+					for _, k := range keys[i:end] {
+						req.Write(s54EncodeCmdStr("GET", fmt.Sprintf("k:%d:%d", wid, k)))
+					}
+					if _, err := c.Write(req.Bytes()); err != nil {
+						failed.Add(1)
+						return
+					}
+					for _, k := range keys[i:end] {
+						v, err := s54ReadVal(br)
+						if err != nil || v.prefix != '$' || v.isNull || string(v.bytes) != fmt.Sprintf("v:%d:%d", wid, k) {
+							failed.Add(1)
+							return
+						}
+					}
+				}
+				if _, err := c.Write(s54EncodeCmdStr("GET", fmt.Sprintf("c:%d", wid))); err != nil {
+					failed.Add(1)
+					return
+				}
+				v, err := s54ReadVal(br)
+				if err != nil || v.prefix != '$' || string(v.bytes) != fmt.Sprint(opsPerWorker/4) {
+					failed.Add(1)
+					return
+				}
+
 			}(w)
 		}
 		wg.Wait()
@@ -669,5 +706,16 @@ func s54RunStressScaled(totalOps int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("failed=%d exit=%d", failed.Load(), out.ExitCode)}
 		}
 		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d pipelined RESP ops + TTL passed", totalOps)}
+	}
+}
+
+func s54MatchesReply(worker, i int, v s54Val) bool {
+	switch i % 4 {
+	case 0, 1:
+		return v.prefix == '+' && v.str == "OK"
+	case 2:
+		return v.prefix == ':' && v.num == int64(i/4+1)
+	default:
+		return v.prefix == '$' && !v.isNull && string(v.bytes) == fmt.Sprintf("v:%d:%d", worker, i-2)
 	}
 }

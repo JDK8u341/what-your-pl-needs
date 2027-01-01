@@ -116,17 +116,17 @@ func buildCases19ErrDiag() []TestCase {
 
 	// Overlapping + 3-line multiline + non-adjacent "..." gap + gutter rollover (line 9 -> line 10)
 	multiLines := []string{
-		"fn demo() {",      // L1
-		"  let a = 1",      // L2
-		"  let b = 2",      // L3
-		"  let c = 3",      // L4
-		"  let d = 4",      // L5
-		"  let e = 5",      // L6
-		"  let f = 6",      // L7
-		"  let g = 7",      // L8
-		"  let h = 8",      // L9
+		"fn demo() {",       // L1
+		"  let a = 1",       // L2
+		"  let b = 2",       // L3
+		"  let c = 3",       // L4
+		"  let d = 4",       // L5
+		"  let e = 5",       // L6
+		"  let f = 6",       // L7
+		"  let g = 7",       // L8
+		"  let h = 8",       // L9
 		"  let res = a + b", // L10
-		"}",                // L11
+		"}",                 // L11
 	}
 	multiSrc := strings.Join(multiLines, "\n") + "\n"
 	lineStart := func(l1 int) int {
@@ -301,25 +301,34 @@ func buildCases19ErrDiag() []TestCase {
 					return oracle.Result{Passed: false, Message: fmt.Sprintf("want exit 0, got %d", act.ExitCode), Actual: string(act.Stderr)}
 				}
 				var out struct {
+					File        string
 					Diagnostics []struct {
-						Spans []struct {
-							StartLine      int `json:"start_line"`
-							StartCol       int `json:"start_col"`
-							StartVisualCol int `json:"start_visual_col"`
-						} `json:"spans"`
-					} `json:"diagnostics"`
+						Code, Severity, Message string
+						Spans                   []struct {
+							Start, End  int
+							Primary     bool
+							StartLine   int `json:"start_line"`
+							EndLine     int `json:"end_line"`
+							StartCol    int `json:"start_col"`
+							EndCol      int `json:"end_col"`
+							StartVisual int `json:"start_visual_col"`
+							EndVisual   int `json:"end_visual_col"`
+						}
+					}
 				}
-				if err := json.Unmarshal(act.Stdout, &out); err != nil {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("invalid json: %v", err)}
+				if err := json.Unmarshal(act.Stdout, &out); err != nil || out.File != "big.src" || len(out.Diagnostics) != numDiags {
+					return oracle.Result{Message: "invalid diagnostics report"}
 				}
-				if len(out.Diagnostics) != numDiags {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("diag count = %d, want %d", len(out.Diagnostics), numDiags)}
-				}
-				lastIdx := numDiags - 1
-				wantLine := lastIdx*step + 1
-				got := out.Diagnostics[lastIdx].Spans[0]
-				if got.StartLine != wantLine || got.StartCol != 14 || got.StartVisualCol != 13 {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("last diag span = %+v, want line=%d col=14 vcol=13", got, wantLine)}
+				for i, d := range out.Diagnostics {
+					if len(d.Spans) != 1 || d.Severity != "error" || d.Code != "E1" || d.Message != "m" {
+						return oracle.Result{Message: fmt.Sprintf("invalid diagnostic %d", i)}
+					}
+					sp := d.Spans[0]
+					line := i*step + 1
+					off := (line-1)*stressLineLen + 13
+					if !sp.Primary || sp.Start != off || sp.End != off+6 || sp.StartLine != line || sp.EndLine != line || sp.StartCol != 14 || sp.EndCol != 20 || sp.StartVisual != 13 || sp.EndVisual != 19 {
+						return oracle.Result{Message: fmt.Sprintf("incorrect projection for diagnostic %d: %+v", i, sp)}
+					}
 				}
 				return oracle.Result{Passed: true, Message: "ok"}
 			},
@@ -450,7 +459,7 @@ func buildCases19ErrDiag() []TestCase {
 				{RelPath: "test.ml", Content: smokeSrc},
 				{RelPath: "diag.json", Content: smokeDiag},
 			},
-			Env: map[string]string{"FORCE_COLOR": "1", "NO_COLOR": "1"},
+			Env:    map[string]string{"FORCE_COLOR": "1", "NO_COLOR": "1"},
 			Oracle: oracle.ExactBytes{Expected: smokeTextWant, WantExit: 0},
 		},
 		{

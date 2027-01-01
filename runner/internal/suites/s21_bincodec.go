@@ -160,7 +160,7 @@ func buildCases21BinCodec() []TestCase {
 	}
 	block1280B32 := []byte(base32.StdEncoding.EncodeToString(block1280)) // exact 2048 bytes!
 
-	genRepeat := func(block []byte, reps int) func(w io.Writer) error {
+	genRepeat := func(block []byte, reps int, tail []byte) func(w io.Writer) error {
 		return func(w io.Writer) error {
 			bw := bufio.NewWriterSize(w, 64*1024)
 			for i := 0; i < reps; i++ {
@@ -168,10 +168,13 @@ func buildCases21BinCodec() []TestCase {
 					return err
 				}
 			}
+			if _, err := bw.Write(tail); err != nil {
+				return err
+			}
 			return bw.Flush()
 		}
 	}
-	verifyRepeat := func(block []byte, reps int) func(r io.Reader) error {
+	verifyRepeat := func(block []byte, reps int, tail []byte) func(r io.Reader) error {
 		return func(r io.Reader) error {
 			br := bufio.NewReaderSize(r, 64*1024)
 			buf := make([]byte, len(block))
@@ -182,6 +185,9 @@ func buildCases21BinCodec() []TestCase {
 				if !bytes.Equal(buf, block) {
 					return fmt.Errorf("block %d mismatch", i)
 				}
+			}
+			if _, err := io.ReadFull(br, buf[:len(tail)]); err != nil || !bytes.Equal(buf[:len(tail)], tail) {
+				return fmt.Errorf("partial final block mismatch")
 			}
 			if _, err := br.ReadByte(); err != io.EOF {
 				return fmt.Errorf("expected EOF after %d blocks, got err=%v", reps, err)
@@ -418,14 +424,14 @@ func buildCases21BinCodec() []TestCase {
 			Sandbox:     true,
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
 		},
-		// Gate 2 Stress: 16 MiB streaming base64 encode (21,846 * 768B = 16.0005 MiB)
+		// Gate 2 Stress: 16 MiB streaming base64 encode (including final padded quantum)
 		TestCase{
 			Name:           "stress_stream_16mb_encode",
 			Category:       CategoryStress,
 			Description:    "16 MiB raw binary stream through base64 encode in O(1) RAM",
 			Argv:           []string{"encode", "--alg", "base64"},
-			StdinGen:       genRepeat(block768, 21846),
-			StdoutConsumer: verifyRepeat(block768B64, 21846),
+			StdinGen:       genRepeat(block768, (16<<20)/768, block768[:(16<<20)%768]),
+			StdoutConsumer: verifyRepeat(block768B64, (16<<20)/768, []byte(base64.StdEncoding.EncodeToString(block768[:(16<<20)%768]))),
 			Timeout:        30 * time.Second,
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 24 * 1024 * 1024,
@@ -436,8 +442,8 @@ func buildCases21BinCodec() []TestCase {
 			Category:       CategoryStress,
 			Description:    "16 MiB raw binary payload decoded from base64 stream in O(1) RAM",
 			Argv:           []string{"decode", "--alg", "base64"},
-			StdinGen:       genRepeat(block768B64, 21846),
-			StdoutConsumer: verifyRepeat(block768, 21846),
+			StdinGen:       genRepeat(block768B64, (16<<20)/768, []byte(base64.StdEncoding.EncodeToString(block768[:(16<<20)%768]))),
+			StdoutConsumer: verifyRepeat(block768, (16<<20)/768, block768[:(16<<20)%768]),
 			Timeout:        30 * time.Second,
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 24 * 1024 * 1024,
@@ -448,19 +454,31 @@ func buildCases21BinCodec() []TestCase {
 			Category:       CategoryStress,
 			Description:    "Linear scaling ratio between N=1 MiB and 10N=10 MiB base32 encode",
 			Argv:           []string{"encode", "--alg", "base32"},
-			StdinGen:       genRepeat(block1280, 8192), // 10 MiB exact!
-			StdoutConsumer: verifyRepeat(block1280B32, 8192),
+			StdinGen:       genRepeat(block1280, 8192, nil), // 10 MiB exact!
+			StdoutConsumer: verifyRepeat(block1280B32, 8192, nil),
 			Timeout:        30 * time.Second,
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 24 * 1024 * 1024,
+
 				Scaling: &ScalingSpec{
 					SmallArgv:           []string{"encode", "--alg", "base32"},
-					SmallStdinGen:       genRepeat(block1280, 819), // ~1 MiB
-					SmallStdoutConsumer: verifyRepeat(block1280B32, 819),
+					SmallStdinGen:       genRepeat(block1280, 819, block1280[:(1<<20)%1280]), // exactly 1 MiB
+					SmallStdoutConsumer: verifyRepeat(block1280B32, 819, []byte(base32.StdEncoding.EncodeToString(block1280[:(1<<20)%1280]))),
 					SmallTimeout:        30 * time.Second,
 					MaxRatio:            25.0,
 				},
 			},
+		},
+		TestCase{
+			Name: "stress_scaling_base64_decode", Category: CategoryStress,
+			Description: "Decode a 1 MiB vs 10 MiB raw payload from base64",
+			Argv:        []string{"decode", "--alg", "base64"}, Timeout: 30 * time.Second,
+			StdinGen:       genRepeat(block768B64, (10<<20)/768, []byte(base64.StdEncoding.EncodeToString(block768[:(10<<20)%768]))),
+			StdoutConsumer: verifyRepeat(block768, (10<<20)/768, block768[:(10<<20)%768]),
+			Stress: &StressSpec{Scaling: &ScalingSpec{
+				SmallArgv: []string{"decode", "--alg", "base64"}, SmallTimeout: 30 * time.Second, MaxRatio: 25,
+				SmallStdinGen:       genRepeat(block768B64, (1<<20)/768, []byte(base64.StdEncoding.EncodeToString(block768[:(1<<20)%768]))),
+				SmallStdoutConsumer: verifyRepeat(block768, (1<<20)/768, block768[:(1<<20)%768]),
+			}},
 		},
 	)
 

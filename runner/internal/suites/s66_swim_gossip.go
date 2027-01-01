@@ -53,9 +53,9 @@ func s66SWIMGossip() ChallengeSuite {
 					Category:           "stress",
 					Description:        "25-node SWIM cluster N=20 vs 10N=200 under 100ms latency & partition nemesis with O(N log N) message amplification < 30/op",
 					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 128 * mib64,
+					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 128 * mib64,
+						MaxWorkingRSSBytes: 32 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s66MakeStressRun(20),
@@ -74,11 +74,19 @@ func s66ReadSet(cl *s7Cluster, node string) (map[int64]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, _ := rep.Body["messages"].([]any)
+	if rep.Body["type"] != "read_ok" {
+		return nil, fmt.Errorf("unexpected read reply %v", rep.Body)
+	}
+	raw, valid := rep.Body["messages"].([]any)
+	if !valid {
+		return nil, fmt.Errorf("missing messages array")
+	}
 	out := make(map[int64]bool, len(raw))
 	for _, x := range raw {
-		if v, ok := s7ToInt64(x); ok {
+		if v, ok := s7ToInt64(x); ok && !out[v] {
 			out[v] = true
+		} else {
+			return nil, fmt.Errorf("invalid or duplicate broadcast message %v", x)
 		}
 	}
 	return out, nil
@@ -89,11 +97,8 @@ func s66WaitConverged(cl *s7Cluster, nodes []string, expected map[int64]bool, ti
 	for time.Now().Before(deadline) {
 		allOK := true
 		for _, n := range nodes {
-			_, _ = cl.SendClientRPC("c1", n, map[string]any{"type": "swim_tick"}, 2*time.Second)
-		}
-		for _, n := range nodes {
 			got, err := s66ReadSet(cl, n)
-			if err != nil || len(got) < len(expected) {
+			if err != nil || len(got) != len(expected) {
 				allOK = false
 				break
 			}
@@ -129,6 +134,16 @@ func s66RunSmokeBroadcast(ctx CustomRunContext) CustomRunResult {
 	}
 
 	nodes := []string{"n0", "n1", "n2", "n3", "n4"}
+	topology := map[string]any{}
+	for i, n := range nodes {
+		topology[n] = []string{nodes[(i+1)%len(nodes)], nodes[(i+len(nodes)-1)%len(nodes)]}
+	}
+	for _, n := range nodes {
+		rep, e := cl.SendClientRPC("c1", n, map[string]any{"type": "topology", "topology": topology}, 2*time.Second)
+		if e != nil || rep.Body["type"] != "topology_ok" {
+			return CustomRunResult{Message: fmt.Sprintf("topology %s: %v %v", n, rep.Body, e)}
+		}
+	}
 	exp := make(map[int64]bool, 20)
 	for i := 0; i < 20; i++ {
 		val := int64(100 + i)
@@ -207,17 +222,14 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	// Block direct link n0 <-> n2; n1, n3, n4 can mediate ping_req!
 	cl.SetAsymmetricDrop("n0", "n2", 1.0)
 	cl.SetAsymmetricDrop("n2", "n0", 1.0)
-	for i := 0; i < 6; i++ {
-		_, _ = cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_tick"}, 2*time.Second)
-		time.Sleep(100 * time.Millisecond)
-	}
+	time.Sleep(900 * time.Millisecond)
 	m0, err := cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_members"}, 3*time.Second)
 	if err != nil {
 		return CustomRunResult{Passed: false, Message: err.Error()}
 	}
 	members0, _ := m0.Body["members"].(map[string]any)
 	n2Info, _ := members0["n2"].(map[string]any)
-	if fmt.Sprint(n2Info["state"]) == "dead" {
+	if fmt.Sprint(n2Info["state"]) != "alive" {
 		st := cl.Stats()
 		return CustomRunResult{Passed: false, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("n2 falsely marked dead despite indirect path: %v", n2Info)}
 	}
@@ -230,7 +242,6 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 		"seq":     int64(999),
 		"updates": []map[string]any{{"node": "n2", "state": "suspect", "inc": int64(0)}},
 	}, 2*time.Second)
-	_, _ = cl.SendClientRPC("c1", "n2", map[string]any{"type": "swim_tick"}, 2*time.Second)
 	m2, _ := cl.SendClientRPC("c1", "n2", map[string]any{"type": "swim_members"}, 3*time.Second)
 	members2, _ := m2.Body["members"].(map[string]any)
 	selfN2, _ := members2["n2"].(map[string]any)
@@ -241,18 +252,25 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	}
 
 	// Now SIGKILL n4 and tick n0..n3 until n0 marks n4 dead
-	_ = cl.KillNode("n4")
+	if _, e := cl.CrashNode("n4"); e != nil {
+		return CustomRunResult{Message: e.Error()}
+	}
 	deadObserved := false
+	suspectObserved := false
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		for _, id := range []string{"n0", "n1", "n2", "n3"} {
-			_, _ = cl.SendClientRPC("c1", id, map[string]any{"type": "swim_tick"}, 2*time.Second)
-		}
 		mr, err := cl.SendClientRPC("c1", "n0", map[string]any{"type": "swim_members"}, 2*time.Second)
 		if err == nil {
 			ms, _ := mr.Body["members"].(map[string]any)
-			if e4, ok := ms["n4"].(map[string]any); ok && fmt.Sprint(e4["state"]) == "dead" {
-				deadObserved = true
+			if e4, ok := ms["n4"].(map[string]any); ok {
+				switch e4["state"] {
+				case "suspect":
+					suspectObserved = true
+				case "dead":
+					deadObserved = true
+				}
+			}
+			if deadObserved {
 				break
 			}
 		}
@@ -260,8 +278,8 @@ func s66RunIndirectAndRefutation(ctx CustomRunContext) CustomRunResult {
 	}
 	_ = cl.Close()
 	st := cl.Stats()
-	if !deadObserved {
-		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "n4 not detected dead after kill"}
+	if !deadObserved || !suspectObserved {
+		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("n4 post-kill transitions suspect=%v dead=%v", suspectObserved, deadObserved)}
 	}
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "SWIM indirect ping_req, incarnation self-refutation, and kill->dead verified"}
 }
@@ -287,7 +305,13 @@ func s66RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	}
 	// Verify exact length == 1 (deduplicated)
 	rep, _ := cl.SendClientRPC("c1", "n2", map[string]any{"type": "read"}, 2*time.Second)
-	raw, _ := rep.Body["messages"].([]any)
+	if rep.Body["type"] != "read_ok" {
+		return CustomRunResult{Message: fmt.Sprintf("unexpected read reply %v", rep.Body)}
+	}
+	raw, valid := rep.Body["messages"].([]any)
+	if !valid {
+		return CustomRunResult{Message: "missing messages array"}
+	}
 	_ = cl.Close()
 	st := cl.Stats()
 	if len(raw) != 1 {
@@ -296,75 +320,121 @@ func s66RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "duplicate resilience verified"}
 }
 
+// s66ConvergenceTimes independently observes each node after network healing.
+// Client read RPCs are not subject to the inter-node link latency.
+func s66ConvergenceTimes(cl *s7Cluster, nodes []string, expected map[int64]bool, limit time.Duration) (time.Duration, error) {
+	start := time.Now()
+	deadline := start.Add(limit)
+	var wg sync.WaitGroup
+	times := make([]time.Duration, len(nodes))
+	for i, n := range nodes {
+		wg.Add(1)
+		go func(i int, n string) {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				got, e := s66ReadSet(cl, n)
+				if e == nil && len(got) == len(expected) {
+					ok := true
+					for v := range expected {
+						if !got[v] {
+							ok = false
+							break
+						}
+					}
+					if ok {
+						times[i] = time.Since(start)
+						return
+					}
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			times[i] = limit + 1
+		}(i, n)
+	}
+	wg.Wait()
+	sort.Slice(times, func(i, j int) bool { return times[i] < times[j] })
+	med := times[len(times)/2]
+	if times[len(times)-1] > limit {
+		return med, fmt.Errorf("incomplete convergence within %v", limit)
+	}
+	return med, nil
+}
+
 func s66MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		cl, err := s7NewCluster(ctx, 25, 2027, func(nodeID, _ string) []string {
 			return []string{"--node-id", nodeID, "--gossip-interval-ms", "80", "--probe-interval-ms", "300", "--suspect-timeout-ms", "2000"}
 		}, s7NemesisCfg{})
 		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
 		defer cl.Close()
-		if err := cl.Start(); err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+		if err = cl.Start(); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
-
-		allNodes := make([]string, 25)
-		for i := 0; i < 25; i++ {
-			allNodes[i] = fmt.Sprintf("n%d", i)
+		all := make([]string, 25)
+		for i := range all {
+			all[i] = fmt.Sprintf("n%d", i)
 		}
-
+		cfg := s7NemesisCfg{MinLatency: 100 * time.Millisecond, MaxLatency: 100 * time.Millisecond}
+		cl.SetNemesis(cfg)
 		cl.MarkWorkloadStart()
-		cl.SetNemesis(s7NemesisCfg{MinLatency: 10 * time.Millisecond, MaxLatency: 40 * time.Millisecond, DropRate: 0.05})
-		// Brief partition of 12 vs 13 during first half of broadcasts
-		cl.SetPartitions([][]string{allNodes[:12], allNodes[12:]})
-
+		before := cl.Stats()
 		exp := make(map[int64]bool, totalOps)
 		var errs atomic.Int64
-		var wg sync.WaitGroup
-		workers := 5
-		perW := totalOps / workers
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func(wid int) {
-				defer wg.Done()
-				for i := 0; i < perW; i++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-						return
-					}
-					val := int64(wid*1000 + i)
-					dest := allNodes[(wid*perW+i)%len(allNodes)]
-					_, err := cl.SendClientRPC(fmt.Sprintf("c%d", wid), dest, map[string]any{"type": "broadcast", "message": val}, 4*time.Second)
-					if err != nil {
-						errs.Add(1)
+		for epoch := 0; epoch < 2; epoch++ {
+			// Alternate the direction of a 12|13 asymmetric partition.
+			for _, left := range all[:12] {
+				for _, right := range all[12:] {
+					if epoch == 0 {
+						cl.SetAsymmetricDrop(left, right, 1)
+						cl.SetAsymmetricDrop(right, left, 0)
+					} else {
+						cl.SetAsymmetricDrop(left, right, 0)
+						cl.SetAsymmetricDrop(right, left, 1)
 					}
 				}
-			}(w)
+			}
+			from, to := epoch*totalOps/2, (epoch+1)*totalOps/2
+			var wg sync.WaitGroup
+			for w := 0; w < 5; w++ {
+				wg.Add(1)
+				go func(w int) {
+					defer wg.Done()
+					for i := from + w; i < to; i += 5 {
+						rep, e := cl.SendClientRPC(fmt.Sprintf("c%d", w), all[i%25], map[string]any{"type": "broadcast", "message": int64(i)}, 4*time.Second)
+						if e != nil || rep.Body["type"] != "broadcast_ok" {
+							errs.Add(1)
+							return
+						}
+					}
+				}(w)
+			}
+			wg.Wait()
+			for i := from; i < to; i++ {
+				exp[int64(i)] = true
+			}
+			// Keep each fault live for one link latency, even on fast SUTs.
+			time.Sleep(100 * time.Millisecond)
 		}
-		for w := 0; w < workers; w++ {
-			for i := 0; i < perW; i++ {
-				exp[int64(w*1000+i)] = true
+		for _, left := range all[:12] {
+			for _, right := range all[12:] {
+				cl.SetAsymmetricDrop(left, right, 0)
+				cl.SetAsymmetricDrop(right, left, 0)
 			}
 		}
-		wg.Wait()
-
-		// Heal partition & relax drop so messages propagate cleanly
-		cl.SetNemesis(s7NemesisCfg{MinLatency: 5 * time.Millisecond, MaxLatency: 15 * time.Millisecond})
-		cl.SetPartitions([][]string{allNodes})
-		convErr := s66WaitConverged(cl, allNodes, exp, 15*time.Second)
+		median, convErr := s66ConvergenceTimes(cl, all, exp, 15*time.Second)
 		cl.MarkWorkloadEnd()
+		atEnd := cl.Stats()
 		_ = cl.Close()
 		st := cl.Stats()
-
-		// Measure inter-node message efficiency (ignore fixed O(N) heartbeat overhead? Check ratio <= 30 or <= 50? Spec: InterNodeMessagesSent / ops < 30 for large N)
-		_ = sort.StringsAreSorted(allNodes)
-		amp := float64(st.InterNodeMessagesSent) / float64(totalOps)
-		if errs.Load() > 0 || convErr != nil {
-			return CustomRunResult{Passed: false, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("errs=%d conv=%v amp=%.2f", errs.Load(), convErr, amp)}
-		}
-		if totalOps >= 200 && amp >= 30.0 {
-			return CustomRunResult{Passed: false, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("message amplification %.2f >= 30 (interNode=%d ops=%d)", amp, st.InterNodeMessagesSent, totalOps)}
-		}
-		return CustomRunResult{Passed: true, Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("25-node %d ops converged (amp=%.2f msgs/op)", totalOps, amp)}
+		sent := atEnd.InterNodeMessagesSent - before.InterNodeMessagesSent
+		drops := atEnd.MessagesDropped - before.MessagesDropped
+		amp := float64(sent) / float64(totalOps)
+		res := CustomRunResult{Duration: st.WorkloadDuration, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("%d broadcasts: amp=%.2f median post-heal convergence=%v drops=%d errors=%d conv=%v", totalOps, amp, median, drops, errs.Load(), convErr)}
+		// The amortized message budget is measured on the published 200-op
+		// workload; 20 ops is the scaling baseline, not a second throughput gate.
+		res.Passed = errs.Load() == 0 && convErr == nil && drops > 0 && median < 600*time.Millisecond && (totalOps < 200 || amp < 30)
+		return res
 	}
 }

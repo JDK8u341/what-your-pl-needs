@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -402,7 +403,7 @@ cmd = ["%s", "log_write", "%s", "c", "c.out", "no"]
 			CustomRun: makeBuildDryDAGRun(100),
 		},
 		{
-			Name:     "stress_200_sequential_spawns",
+			Name:     "stress_100_sequential_spawns",
 			Category: CategoryStress,
 			Sandbox:  true,
 			Timeout:  45 * time.Second,
@@ -416,10 +417,12 @@ cmd = ["%s", "log_write", "%s", "c", "c.out", "no"]
 				}
 				ws := filepath.Join(ctx.WorkDir, "seq100")
 				_ = os.MkdirAll(ws, 0o755)
-				h := tomlEscPath(helper)
 				var b strings.Builder
-				for i := 0; i < 100; i++ {
-					fmt.Fprintf(&b, "[targets.t%03d]\ncmd = [\"%s\", \"write\", \"o%03d.txt\", \"v%d\"]\noutputs = [\"o%03d.txt\"]\n\n", i, h, i, i, i)
+				logPath := filepath.Join(ws, "exec.log")
+				names := make([]string, 100)
+				for i := range names {
+					names[i] = fmt.Sprintf("t%03d", i)
+					fmt.Fprintf(&b, "[targets.%s]\ncmd = [%q, \"log_write\", %q, %q, \"o%03d.txt\", \"v%d\"]\noutputs = [\"o%03d.txt\"]\n\n", names[i], helper, logPath, names[i], i, i, i)
 				}
 				manP := filepath.Join(ws, "build.toml")
 				_ = os.WriteFile(manP, []byte(b.String()), 0o644)
@@ -432,10 +435,18 @@ cmd = ["%s", "log_write", "%s", "c", "c.out", "no"]
 				if r2.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("pass2 failed: %d", r2.ExitCode)}
 				}
-				var m2 map[string]any
-				_ = json.Unmarshal(r2.Stdout, &m2)
-				if sk, _ := m2["skipped"].([]any); len(sk) != 100 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 100 skipped on pass2, got %d", len(sk))}
+				if !validBuildPlan(r1.Stdout, names, nil) || !validBuildPlan(r2.Stdout, nil, names) {
+					return CustomRunResult{Message: "incorrect 100-target build or incremental plan"}
+				}
+				log, err := os.ReadFile(logPath)
+				if err != nil || string(log) != strings.Join(names, "\n")+"\n" {
+					return CustomRunResult{Message: "expected exactly 100 child executions across the two passes"}
+				}
+				for i := range names {
+					v, err := os.ReadFile(filepath.Join(ws, fmt.Sprintf("o%03d.txt", i)))
+					if err != nil || string(v) != fmt.Sprintf("v%d", i) {
+						return CustomRunResult{Message: "missing or incorrect child output"}
+					}
 				}
 				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, r2.PeakRSSBytes)}
 			},
@@ -443,25 +454,85 @@ cmd = ["%s", "log_write", "%s", "c", "c.out", "no"]
 	}
 }
 
+func validBuildPlan(data []byte, executed, skipped []string) bool {
+	var rep struct {
+		Ok                        bool
+		Executed, Skipped, Failed []string
+	}
+	return json.Unmarshal(data, &rep) == nil && rep.Ok && rep.Executed != nil && rep.Skipped != nil && rep.Failed != nil && len(rep.Failed) == 0 && slices.Equal(rep.Executed, executed) && slices.Equal(rep.Skipped, skipped)
+}
+
 func makeBuildDryDAGRun(n int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		ws := filepath.Join(ctx.WorkDir, fmt.Sprintf("dag_%d", n))
-		_ = os.MkdirAll(ws, 0o755)
-		_ = os.WriteFile(filepath.Join(ws, "leaf.txt"), []byte("1"), 0o644)
+		helper, err := buildMinibuildHelper(ctx)
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		ws, err := os.MkdirTemp(ctx.WorkDir, "dag-")
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		leaf := filepath.Join(ws, "leaf.txt")
+		if err := os.WriteFile(leaf, []byte("initial"), 0644); err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		log := filepath.Join(ws, "executions")
 		var b strings.Builder
+		var names, dirty, other []string
+		// Two interleaved chains. Changing one source invalidates exactly half
+		// the graph, distinguishing true propagation from rebuilding everything.
 		for i := 0; i < n; i++ {
-			if i == 0 {
-				fmt.Fprintf(&b, "[targets.n%03d]\ncmd = [\"noop\"]\ninputs = [\"leaf.txt\"]\noutputs = [\"o0.txt\"]\n\n", i)
+			name := fmt.Sprintf("n%03d", i)
+			names = append(names, name)
+			fmt.Fprintf(&b, "[targets.%s]\ncmd = [%q,\"log_write\",%q,%q,%q,%q]\noutputs=[%q]\n", name, helper, log, name, name+".out", name, name+".out")
+			if i >= 2 {
+				fmt.Fprintf(&b, "deps=[\"n%03d\"]\n", i-2)
+			} else if i == 0 {
+				b.WriteString("inputs=[\"leaf.txt\"]\n")
+			}
+			if i%2 == 0 {
+				dirty = append(dirty, name)
 			} else {
-				fmt.Fprintf(&b, "[targets.n%03d]\ndeps = [\"n%03d\"]\ncmd = [\"noop\"]\ninputs = [\"o%d.txt\"]\noutputs = [\"o%d.txt\"]\n\n", i, i-1, i-1, i)
+				other = append(other, name)
 			}
 		}
-		manP := filepath.Join(ws, "build.toml")
-		_ = os.WriteFile(manP, []byte(b.String()), 0o644)
-		res := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "-f", manP, "--dry-run", "--json"), ws, ctx.Env, nil, ctx.Timeout)
-		if res.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("dry dag %d exit=%d stderr=%s", n, res.ExitCode, res.Stderr), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
+		man := filepath.Join(ws, "build.toml")
+		if err := os.WriteFile(man, []byte(b.String()), 0644); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
+		run := func(dry bool) SubprocessOutcome {
+			argv := append(append([]string(nil), ctx.BaseCmd...), "-f", man, "--json")
+			if dry {
+				argv = append(argv, "--dry-run")
+			}
+			return ctx.RunProcess(argv, ws, ctx.Env, nil, ctx.Timeout)
+		}
+		cold := run(true)
+		if cold.ExitCode != 0 || !validBuildPlan(cold.Stdout, names, nil) {
+			return CustomRunResult{Message: "wrong cold dry-run plan"}
+		}
+		if _, err = os.Stat(log); !os.IsNotExist(err) {
+			return CustomRunResult{Message: "dry-run spawned children"}
+		}
+		if _, err = os.Stat(filepath.Join(ws, ".minibuild-cache.json")); !os.IsNotExist(err) {
+			return CustomRunResult{Message: "dry-run wrote cache"}
+		}
+		prime := run(false)
+		if prime.ExitCode != 0 || !validBuildPlan(prime.Stdout, names, nil) {
+			return CustomRunResult{Message: "could not prime incremental cache"}
+		}
+		if err := os.WriteFile(leaf, []byte("changed"), 0644); err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		hot := run(true)
+		if hot.ExitCode != 0 || !validBuildPlan(hot.Stdout, dirty, other) {
+			return CustomRunResult{Message: "wrong one-leaf invalidation set/order"}
+		}
+		raw, err := os.ReadFile(log)
+		if err != nil || string(raw) != strings.Join(names, "\n")+"\n" {
+			return CustomRunResult{Message: "unexpected subprocesses during dry-run"}
+		}
+		// Cache priming creates the fixture and is not part of timed dry-run scaling.
+		return CustomRunResult{Passed: true, InvocationCount: 2, Duration: cold.Duration + hot.Duration, PeakRSSBytes: maxU64(cold.PeakRSSBytes, hot.PeakRSSBytes)}
 	}
 }

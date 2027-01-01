@@ -39,31 +39,40 @@ func buildCases49CdcSync() []TestCase {
 
 				r1 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "chunk", p), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 				r2 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "chunk", p), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-				if r1.ExitCode != 0 || !bytes.Equal(r1.Stdout, r2.Stdout) {
+				if r1.ExitCode != 0 || r2.ExitCode != 0 || !bytes.Equal(r1.Stdout, r2.Stdout) {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("chunk determinism failed: code=%d", r1.ExitCode)}
 				}
 				var m struct {
 					FileSize   int64  `json:"file_size"`
 					FileSHA256 string `json:"file_sha256"`
+					AvgSize    int    `json:"avg_size"`
 					MinSize    int    `json:"min_size"`
 					MaxSize    int    `json:"max_size"`
 					Chunks     []struct {
-						Offset int64 `json:"offset"`
-						Length int   `json:"length"`
+						SHA    string `json:"sha256"`
+						Offset int64  `json:"offset"`
+						Length int    `json:"length"`
 					} `json:"chunks"`
 				}
 				if err := json.Unmarshal(r1.Stdout, &m); err != nil {
 					return CustomRunResult{Passed: false, Message: err.Error()}
 				}
-				var sumLen int64
-				for idx, c := range m.Chunks {
-					sumLen += int64(c.Length)
-					if idx < len(m.Chunks)-1 && (c.Length < m.MinSize || c.Length > m.MaxSize) {
-						return CustomRunResult{Passed: false, Message: fmt.Sprintf("chunk %d out of bounds: %d", idx, c.Length)}
-					}
+				if m.FileSHA256 != fmt.Sprintf("%x", sha256.Sum256(data)) || m.FileSize != int64(len(data)) || m.MinSize != 2048 || m.AvgSize != 8192 || m.MaxSize != 32768 {
+					return CustomRunResult{Message: "incorrect chunk header, input SHA or defaults"}
 				}
-				if sumLen != m.FileSize || m.FileSize != int64(len(data)) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("chunk sum mismatch: %d != %d", sumLen, m.FileSize)}
+				var off int64
+				for i, c := range m.Chunks {
+					if c.Offset != off || c.Length <= 0 || c.Length > m.MaxSize || i+1 < len(m.Chunks) && c.Length < m.MinSize || int64(c.Length) > int64(len(data))-off {
+						return CustomRunResult{Message: fmt.Sprintf("noncontiguous or out-of-bounds chunk %d", i)}
+					}
+					end := off + int64(c.Length)
+					if c.SHA != fmt.Sprintf("%x", sha256.Sum256(data[off:end])) {
+						return CustomRunResult{Message: fmt.Sprintf("incorrect digest for chunk %d", i)}
+					}
+					off = end
+				}
+				if off != int64(len(data)) {
+					return CustomRunResult{Message: "chunk list does not cover whole file"}
 				}
 				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration, PeakRSSBytes: r1.PeakRSSBytes}
 			},
@@ -122,8 +131,9 @@ func buildCases49CdcSync() []TestCase {
 					}
 					var dm map[string]any
 					_ = json.Unmarshal(rd.Stdout, &dm)
-					if dm["reuse_ratio"].(float64) < sc.minRatio {
-						return CustomRunResult{Passed: false, Message: fmt.Sprintf("%s reuse_ratio %.4f < %.2f", sc.name, dm["reuse_ratio"].(float64), sc.minRatio)}
+					ratio, ok := dm["reuse_ratio"].(float64)
+					if !ok || ratio < sc.minRatio || ratio > 1 {
+						return CustomRunResult{Passed: false, Message: fmt.Sprintf("%s reuse_ratio %.4f < %.2f", sc.name, ratio, sc.minRatio)}
 					}
 
 					ra := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "apply", "--old", oldP, "--delta", delP, "--out", outP), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
@@ -175,31 +185,70 @@ func buildCases49CdcSync() []TestCase {
 			Sandbox:  true,
 			Timeout:  10 * time.Second,
 			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				orig := deterministicBenchBytes(64 * 1024)
-				edited := append([]byte{0x99}, orig...)
+				// Interop fixture independent of the candidate's CBOR writer. A byte
+				// near the end of an arbitrary CBOR map need not be either a
+				// copy offset or a literal. Change the *specified operands*.
+				orig := []byte("abcdef")
 				target := filepath.Join(ctx.WorkDir, "target.bin")
-				newP := filepath.Join(ctx.WorkDir, "new.bin")
-				deltaP := filepath.Join(ctx.WorkDir, "d.cbor")
-				_ = os.WriteFile(target, orig, 0o644)
-				_ = os.WriteFile(newP, edited, 0o644)
-
-				_ = ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "delta", "--old", target, "--new", newP, "--out", deltaP), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-				raw, rerr := os.ReadFile(deltaP)
-				if rerr != nil || len(raw) < 4 {
-					return CustomRunResult{Passed: false, Message: "missing or truncated delta"}
+				delta := filepath.Join(ctx.WorkDir, "fixture.cbor")
+				base := filepath.Join(ctx.WorkDir, "base.bin")
+				if err := os.WriteFile(base, orig, 0644); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
-				raw[len(raw)-2] ^= 0xFF
-				_ = os.WriteFile(deltaP, raw, 0o644)
-
-				ra := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "apply", "--old", target, "--delta", deltaP, "--out", target), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-				if ra.ExitCode != 1 || len(bytes.TrimSpace(ra.Stderr)) == 0 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("corrupt delta expected exit 1, got %d", ra.ExitCode)}
+				var metrics CustomRunResult
+				for _, v := range []struct {
+					offset, payload byte
+					good            bool
+				}{{1, '!', true}, {2, '!', false}, {1, '?', false}} {
+					if err := os.WriteFile(target, orig, 0644); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+					if err := os.WriteFile(delta, fixtureCDCWireDelta(v.offset, v.payload), 0644); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+					r := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "apply", "--old", base, "--delta", delta, "--out", target), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+					body, err := os.ReadFile(target)
+					if err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+					if v.good {
+						if r.ExitCode != 0 || string(body) != "bc!" {
+							return CustomRunResult{Message: "could not apply independent valid CBOR delta"}
+						}
+					} else if r.ExitCode != 1 || len(bytes.TrimSpace(r.Stderr)) == 0 || !bytes.Equal(body, orig) {
+						return CustomRunResult{Message: "mismatched literal/copy clobbered output or was accepted"}
+					}
+					metrics.InvocationCount++
+					metrics.Duration += r.Duration
+					metrics.PeakRSSBytes = maxU64(metrics.PeakRSSBytes, r.PeakRSSBytes)
 				}
-				got, _ := os.ReadFile(target)
-				if !bytes.Equal(got, orig) {
-					return CustomRunResult{Passed: false, Message: "target clobbered on corrupt delta"}
+				metrics.Passed = true
+				return metrics
+			},
+		},
+		{
+			Name: "dedup_stats_without_delta", Category: CategoryConformance, Sandbox: true, Timeout: 10 * time.Second,
+			CustomRun: func(ctx CustomRunContext) CustomRunResult {
+				body := deterministicBenchBytes(100_000)
+				p := filepath.Join(ctx.WorkDir, "sample.bin")
+				if err := os.WriteFile(p, body, 0644); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
-				return CustomRunResult{Passed: true, Duration: ra.Duration}
+				r := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "dedup-stats", "--old", p, "--new", p), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+				var m map[string]any
+				if r.ExitCode != 0 || json.Unmarshal(r.Stdout, &m) != nil {
+					return CustomRunResult{Message: "dedup-stats failed"}
+				}
+				for _, k := range []string{"new_size", "old_size", "reused_bytes"} {
+					if m[k] != float64(len(body)) {
+						return CustomRunResult{Message: "incorrect " + k + " for identical files"}
+					}
+				}
+				delta, hasDelta := m["delta_bytes"].(float64)
+				if m["literal_bytes"] != float64(0) || m["reuse_ratio"] != float64(1) || !hasDelta || delta < 0 {
+					return CustomRunResult{Message: "incorrect identical-file reuse report"}
+				}
+				return CustomRunResult{Passed: true, Duration: r.Duration, PeakRSSBytes: r.PeakRSSBytes}
 			},
 		},
 		{
@@ -233,10 +282,10 @@ func buildCases49CdcSync() []TestCase {
 				MaxWorkingRSSBytes: 32 << 20,
 				Scaling: &ScalingSpec{
 					MaxRatio:       25.0,
-					SmallCustomRun: makeCDCScalingRun(400 * 1024),
+					SmallCustomRun: makeCDCScalingRun(400_000),
 				},
 			},
-			CustomRun: makeCDCScalingRun(4 * 1024 * 1024),
+			CustomRun: makeCDCScalingRun(4_000_000),
 		},
 	}
 }
@@ -260,12 +309,18 @@ func makeCDCScalingRun(sz int) func(CustomRunContext) CustomRunResult {
 		if rd.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc delta %d exit=%d err=%s", sz, rd.ExitCode, rd.Stderr), ExitCode: rd.ExitCode, Duration: rd.Duration, PeakRSSBytes: rd.PeakRSSBytes}
 		}
-		var dm map[string]any
-		_ = json.Unmarshal(rd.Stdout, &dm)
-		if dm["reuse_ratio"].(float64) < 0.90 || dm["delta_bytes"].(float64) >= 0.15*float64(len(edited)) {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc metrics out of spec: %v", dm)}
+		var dm struct {
+			Old     int64   `json:"old_size"`
+			New     int64   `json:"new_size"`
+			Reused  int64   `json:"reused_bytes"`
+			Literal int64   `json:"literal_bytes"`
+			Ratio   float64 `json:"reuse_ratio"`
+			Delta   int64   `json:"delta_bytes"`
 		}
-
+		st, err := os.Stat(delP)
+		if json.Unmarshal(rd.Stdout, &dm) != nil || err != nil || dm.Delta != st.Size() || dm.Old != int64(len(orig)) || dm.New != int64(len(edited)) || dm.Reused < 0 || dm.Literal < 0 || dm.Reused+dm.Literal != dm.New || dm.Ratio < 0.90 || dm.Ratio > 1 || float64(dm.Reused) < 0.9*float64(dm.New) || float64(dm.Delta) >= 0.15*float64(dm.New) {
+			return CustomRunResult{Message: "incorrect delta artifact size or reuse metrics"}
+		}
 		ra := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "apply", "--old", oldP, "--delta", delP, "--out", outP), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 		if ra.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc apply %d failed: %s", sz, ra.Stderr)}
@@ -273,9 +328,21 @@ func makeCDCScalingRun(sz int) func(CustomRunContext) CustomRunResult {
 		wantSum := sha256.Sum256(edited)
 		var am map[string]any
 		_ = json.Unmarshal(ra.Stdout, &am)
-		if am["sha256"] != hex.EncodeToString(wantSum[:]) {
+		actual, readErr := os.ReadFile(outP)
+		if readErr != nil || !bytes.Equal(actual, edited) || am["ok"] != true || am["size"] != float64(len(edited)) || am["sha256"] != hex.EncodeToString(wantSum[:]) {
 			return CustomRunResult{Passed: false, Message: "cdc apply SHA mismatch"}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: rd.Duration + ra.Duration, PeakRSSBytes: maxU64(rd.PeakRSSBytes, ra.PeakRSSBytes)}
+		return CustomRunResult{Passed: true, ExitCode: 0, InvocationCount: 2, Duration: rd.Duration + ra.Duration, PeakRSSBytes: maxU64(rd.PeakRSSBytes, ra.PeakRSSBytes)}
 	}
+}
+
+// CBOR {v:1, new_size:3, new_sha256:SHA256("bc!"), ops:[[0,offset,2],[1,bytes(payload)]]}
+// Both copy offsets used by the fixture are in range; integrity, not an access
+// violation, distinguishes the good and bad outputs.
+func fixtureCDCWireDelta(offset, payload byte) []byte {
+	sum := sha256.Sum256([]byte("bc!"))
+	b := []byte("\xa4\x61v\x01\x68new_size\x03\x6anew_sha256\x58\x20")
+	b = append(b, sum[:]...)
+	b = append(b, []byte("\x63ops\x82\x83\x00")...)
+	return append(b, offset, 0x02, 0x82, 0x01, 0x41, payload)
 }

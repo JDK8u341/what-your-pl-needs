@@ -123,7 +123,7 @@ FUNCTION pubgrub_solve(root_pkg, root_ver, provider) -> Result<Map<Pkg, Ver>, De
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
 | `smoke` | `pubgrub_diamond_and_prerelease` | SemVer 2.0 diamond constraint intersection (`^1.2.0` + `<1.5.0`), `~` / `^0.x` rules, prerelease ordering (`1.0.0-alpha.1 < 1.0.0-beta < 1.0.0`), and `tree` output | `CanonicalJSON` / `ExactTextLines` |
-| `conformance` | `pubgrub_50_conflict_and_unsat_proof` | 50-case conformance suite adapted from `pubgrub-rs` & Dart `pub` (diamond conflicts, dependency cycles, incompatible transitive ranges, unsolvable graphs reporting exact `root_cause_packages`) | `CustomFunc` (constraint satisfaction + UNSAT root cause check) |
+| `conformance` | `pubgrub_50_conflict_and_unsat_proof` | 50 independently generated PubGrub-style conformance cases (rather than a verbatim import of upstream suites) (diamond conflicts, dependency cycles, incompatible transitive ranges, unsolvable graphs reporting exact `root_cause_packages`) | `CustomFunc` (constraint satisfaction + UNSAT root cause check) |
 | `conformance` | `pubgrub_registry_install_and_tamper_reject` | End-to-end against live `#79` HTTP registry (`net-protocol`): `resolve` → lockfile → `install --frozen` → verify unpacked files; flip 1 bit in cached/remote `.tar.gz` → `install --frozen` rejects with `exit 1` | `CustomRun` (`net-protocol`) |
 | `adversarial` | `pubgrub_bad_semver_missing_frozen_and_flags` | Invalid SemVer `"1.2"`, missing lockfile under `--frozen`, nonexistent registry → exit `1`; invalid subcommand → exit `2` | `ExitAndNonEmptyStderr` |
 

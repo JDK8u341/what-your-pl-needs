@@ -126,7 +126,7 @@ FUNCTION run_mininl(stdin_reader, stdout_writer) -> ExitCode:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_rss_40mb` | 500,000 lines (~40 MB total) streamed to `stdin`; verify exact line count & sample checksum | `PeakRSS <= M_base + 24 MB`, timeout `30s` | `DP-06` (kills `read_all()`), `DP-03` (kills non-TCO recursion) |
+| `stress_rss_40mb` | 500,000 lines (~40 MB total) streamed to `stdin`; verify exact line count & sample checksum | `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (kills `read_all()`), `DP-03` (kills non-TCO recursion) |
 | `stress_scaling` | $N = 20{,}000$ lines vs $10N = 200{,}000$ lines | `ScalingRatio <= 15.0`, timeout `30s` | `DP-01` (kills $O(n^2)$ string concatenation) |
 
 ---

@@ -240,6 +240,9 @@ func s83MakeStress(numTris int) func(CustomRunContext) CustomRunResult {
 		if err != nil || img.Bounds().Dx() != 320 || img.Bounds().Dy() != 240 {
 			return s9Fail("invalid 320x240 output PNG", 1, o.PeakRSSBytes, o.Duration, o)
 		}
+		if err := s9RenderQuality(83, numTris, img); err != nil {
+			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
+		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}
 }

@@ -24,52 +24,54 @@ func s51DNSWire() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-03", "DP-05", "DP-08"},
 		Reuses:          []int{11, 12, 20, 24},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "smoke_a_and_aaaa",
-				Category:    "smoke",
-				Description: "Resolve A and AAAA records with RFC 1035 name compression pointers",
-				Timeout:     8 * time.Second,
-				CustomRun:   s51RunSmokeAAndAAAA,
-			},
-			{
-				Name:        "cname_chain_and_compression",
-				Category:    "conformance",
-				Description: "Decode CNAME chain and multi-hop compression pointers cleanly",
-				Timeout:     8 * time.Second,
-				CustomRun:   s51RunCNAMEChain,
-			},
-			{
-				Name:        "udp_drop_retry_and_tc_tcp_fallback",
-				Category:    "conformance",
-				Description: "Retry dropped UDP queries and automatically fall back to TCP on TC=1",
-				Timeout:     10 * time.Second,
-				CustomRun:   s51RunRetryAndTCFallback,
-			},
-			{
-				Name:        "nxdomain_and_pointer_loop_rejection",
-				Category:    "adversarial",
-				Description: "Return NXDOMAIN cleanly, reject pointer-loop packets without hanging, and reject invalid CLI inputs",
-				Timeout:     8 * time.Second,
-				CustomRun:   s51RunAdversarial,
-			},
-			{
-				Name:               "stress_1000_concurrent_queries_and_timeouts",
-				Category:           "stress",
-				Description:        "1000 concurrent DNS queries with deterministic packet drops and retries",
-				Timeout:            60 * time.Second,
-				MaxWorkingRSSBytes: 24 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 24 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s51RunStressScaled(100),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "smoke_a_and_aaaa",
+					Category:    "smoke",
+					Description: "Resolve A and AAAA records with RFC 1035 name compression pointers",
+					Timeout:     8 * time.Second,
+					CustomRun:   s51RunSmokeAAndAAAA,
 				},
-				CustomRun: s51RunStressScaled(1000),
-			},
-		} },
+				{
+					Name:        "cname_chain_and_compression",
+					Category:    "conformance",
+					Description: "Decode CNAME chain and multi-hop compression pointers cleanly",
+					Timeout:     8 * time.Second,
+					CustomRun:   s51RunCNAMEChain,
+				},
+				{
+					Name:        "udp_drop_retry_and_tc_tcp_fallback",
+					Category:    "conformance",
+					Description: "Retry dropped UDP queries and automatically fall back to TCP on TC=1",
+					Timeout:     10 * time.Second,
+					CustomRun:   s51RunRetryAndTCFallback,
+				},
+				{
+					Name:        "nxdomain_and_pointer_loop_rejection",
+					Category:    "adversarial",
+					Description: "Return NXDOMAIN cleanly, reject pointer-loop packets without hanging, and reject invalid CLI inputs",
+					Timeout:     8 * time.Second,
+					CustomRun:   s51RunAdversarial,
+				},
+				{
+					Name:               "stress_chained_compression_and_large_tcp",
+					Category:           "stress",
+					Description:        "20 vs 200 TCP responses with 100 chained, compressed answer RRs; compare each field",
+					Timeout:            30 * time.Second,
+					MaxWorkingRSSBytes: 32 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 32 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s51RunStressScaled(20),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s51RunStressScaled(200),
+				},
+			}
+		},
 	}
 }
 
@@ -430,7 +432,7 @@ func s51RunSmokeAAndAAAA(ctx CustomRunContext) CustomRunResult {
 		Duration:        time.Since(start),
 		PeakRSSBytes:    peak,
 		InvocationCount: 5,
-		Message:           "A, AAAA, TXT, MX, and SRV resolved cleanly",
+		Message:         "A, AAAA, TXT, MX, and SRV resolved cleanly",
 	}
 }
 
@@ -483,7 +485,7 @@ func s51RunCNAMEChain(ctx CustomRunContext) CustomRunResult {
 		Duration:        time.Since(start),
 		PeakRSSBytes:    out.PeakRSSBytes,
 		InvocationCount: 1,
-		Message:           "multi-hop CNAME chain with cross-RR compression pointers decoded",
+		Message:         "multi-hop CNAME chain with cross-RR compression pointers decoded",
 	}
 }
 
@@ -548,7 +550,7 @@ func s51RunRetryAndTCFallback(ctx CustomRunContext) CustomRunResult {
 		Duration:        time.Since(start),
 		PeakRSSBytes:    peak,
 		InvocationCount: 2,
-		Message:           "UDP retry on drop and automatic TCP fallback on TC=1 passed",
+		Message:         "UDP retry on drop and automatic TCP fallback on TC=1 passed",
 	}
 }
 
@@ -621,27 +623,22 @@ func s51RunAdversarial(ctx CustomRunContext) CustomRunResult {
 		Duration:        time.Since(start),
 		PeakRSSBytes:    peak,
 		InvocationCount: 3,
-		Message:           "NXDOMAIN, compression pointer loop guard, and CLI validation verified",
+		Message:         "NXDOMAIN, compression pointer loop guard, and CLI validation verified",
 	}
 }
 
 func s51RunStressScaled(totalQueries int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
+		var ids sync.Map
 		addr, stop, err := s51StartMockDNS(ctx.Ctx, func(req []byte, isTCP bool, attempt int) ([]byte, bool) {
-			id, qname, _, _, err := s51ParseQuestion(req)
-			if err != nil {
+			id, q, typ, qend, err := s51ParseQuestion(req)
+			if err != nil || !isTCP || typ != 1 {
 				return nil, true
 			}
-			// Drop 15% of first attempts deterministically by query ID/name to force retry path
-			if attempt == 1 && (int(id)+len(qname))%7 == 0 {
-				return nil, true
-			}
-			ip := net.IPv4(10, byte(id>>8), byte(id&0xff), byte(len(qname)&0xff)).To4()
-			resp, _ := s51BuildResp(req, 0x8180, []s51RR{
-				{NamePtr: 12, Type: 1, TTL: 60, RData: ip},
-			})
-			return resp, false
+			ids.Store(q, id)
+			resp, err := s51StressResponse(req, qend)
+			return resp, err != nil
 		})
 		if err != nil {
 			return CustomRunResult{Passed: false, Message: err.Error()}
@@ -672,7 +669,7 @@ func s51RunStressScaled(totalQueries int) func(CustomRunContext) CustomRunResult
 						return
 					}
 					domain := fmt.Sprintf("host-%d.stress.test", i)
-					out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "query", "--server", addr, "--name", domain, "--type", "A", "--timeout-ms", "200", "--retries", "2"), ctx.WorkDir, ctx.Env, nil, 5*time.Second)
+					out := ctx.RunProcess(append(append([]string{}, ctx.BaseCmd...), "query", "--server", addr, "--name", domain, "--type", "A", "--tcp", "--timeout-ms", "1500", "--retries", "0"), ctx.WorkDir, ctx.Env, nil, 5*time.Second)
 					mu.Lock()
 					if out.PeakRSSBytes > peak {
 						peak = out.PeakRSSBytes
@@ -683,11 +680,12 @@ func s51RunStressScaled(totalQueries int) func(CustomRunContext) CustomRunResult
 							firstFail = fmt.Sprintf("q=%s code=%d err=%v stderr=%s", domain, out.ExitCode, out.StartErr, string(out.Stderr))
 						}
 					} else {
-						var parsed s51JSONOutput
-						if jerr := json.Unmarshal(out.Stdout, &parsed); jerr != nil || parsed.RCodeName != "NOERROR" || len(parsed.Answers) != 1 {
+						id, ok := ids.Load(domain)
+						verr := s51CheckStress(out.Stdout, domain, id)
+						if !ok || verr != nil {
 							failedCount.Add(1)
 							if firstFail == "" {
-								firstFail = fmt.Sprintf("q=%s bad json=%s", domain, string(out.Stdout))
+								firstFail = fmt.Sprintf("q=%s mismatching TCP answers: %v", domain, verr)
 							}
 						}
 					}
@@ -703,7 +701,7 @@ func s51RunStressScaled(totalQueries int) func(CustomRunContext) CustomRunResult
 				Duration:        time.Since(start),
 				PeakRSSBytes:    peak,
 				InvocationCount: totalQueries,
-				Message:           fmt.Sprintf("%d/%d queries failed: %s", failedCount.Load(), totalQueries, firstFail),
+				Message:         fmt.Sprintf("%d/%d queries failed: %s", failedCount.Load(), totalQueries, firstFail),
 			}
 		}
 		return CustomRunResult{
@@ -711,7 +709,57 @@ func s51RunStressScaled(totalQueries int) func(CustomRunContext) CustomRunResult
 			Duration:        time.Since(start),
 			PeakRSSBytes:    peak,
 			InvocationCount: totalQueries,
-			Message:           fmt.Sprintf("%d concurrent DNS queries with deterministic drops passed", totalQueries),
+			Message:         fmt.Sprintf("%d large chained TCP DNS replies checked", totalQueries),
 		}
 	}
+}
+
+// Cross-RR chains are bounded (five links maximum), with nonconstant owner,
+// TTL and address values. Decoding must follow both a label+suffix pointer
+// in RDATA and pointers to earlier owner fields.
+func s51StressResponse(req []byte, qend int) ([]byte, error) {
+	nxt := qend
+	var rrs []s51RR
+	var owner uint16
+	for i := 0; i < 100; i++ {
+		if i%5 == 0 {
+			data := []byte{2, 'n', byte('a' + i/5), 0xc0, 0x0c}
+			rrs = append(rrs, s51RR{NamePtr: 12, Type: 5, TTL: uint32(300 + i), RData: data})
+			owner = uint16(nxt + 12)
+			nxt += 12 + len(data)
+		} else {
+			rrs = append(rrs, s51RR{NamePtr: owner, Type: 1, TTL: uint32(300 + i), RData: []byte{192, 0, 2, byte(i + 1)}})
+			owner = uint16(nxt)
+			nxt += 16
+		}
+	}
+	return s51BuildResp(req, 0x8180, rrs)
+}
+func s51CheckStress(data []byte, domain string, wantID any) error {
+	var p struct {
+		ID        *uint16
+		RCode     *int
+		RCodeName string `json:"rcode_name"`
+		Transport string
+		Fallback  *bool `json:"truncated_fallback"`
+		Question  struct{ Name, Type string }
+		Answers   []s51JSONAnswer
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	if p.ID == nil || *p.ID != wantID || p.RCode == nil || *p.RCode != 0 || p.RCodeName != "NOERROR" || p.Transport != "tcp" || p.Fallback == nil || *p.Fallback || p.Question.Name != domain || p.Question.Type != "A" || len(p.Answers) != 100 {
+		return fmt.Errorf("invalid envelope or answer count: %d", len(p.Answers))
+	}
+	for i, r := range p.Answers {
+		alias := fmt.Sprintf("n%c.%s", 'a'+i/5, domain)
+		owner, ty, rdata := alias, "A", fmt.Sprintf("192.0.2.%d", i+1)
+		if i%5 == 0 {
+			owner, ty, rdata = domain, "CNAME", alias
+		}
+		if r.Name != owner || r.Type != ty || r.TTL != uint32(300+i) || s51DataStr(r.Data) != rdata {
+			return fmt.Errorf("answer %d: want %s %s %d %s", i, owner, ty, 300+i, rdata)
+		}
+	}
+	return nil
 }

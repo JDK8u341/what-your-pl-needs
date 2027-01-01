@@ -361,6 +361,8 @@ type s7NemesisCfg struct {
 	MaxLatency time.Duration
 	DropRate   float64
 	DupRate    float64
+	// DuplicateCopies is the total deliveries when duplication triggers; default two.
+	DuplicateCopies int
 }
 
 type s7SimNode struct {
@@ -396,6 +398,7 @@ type s7Cluster struct {
 	asymDrops        map[string]float64
 	nemesis          s7NemesisCfg
 	pendingRPCs      map[s7ClientReplyKey]chan s7MaelstromMsg
+	peerProbe        *s7PeerProbe
 	nextMsgID        atomic.Int64
 	maxPeakRSS       uint64
 	invocations      int
@@ -535,8 +538,25 @@ func (c *s7Cluster) readLoop(id string, proc ManagedProc) {
 	}
 }
 
+type s7PeerProbe struct {
+	from, to, typ string
+	reply         chan s7MaelstromMsg
+}
+
 func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 	c.msgsSent.Add(1)
+	c.mu.Lock()
+	probe := c.peerProbe
+	if probe != nil && msg.Src == probe.from && msg.Dest == probe.to && msg.Body["type"] == probe.typ {
+		c.peerProbe = nil
+		c.mu.Unlock()
+		select {
+		case probe.reply <- msg:
+		default:
+		}
+		return
+	}
+	c.mu.Unlock()
 	if msg.Body != nil {
 		if rawReplyTo, ok := msg.Body["in_reply_to"]; ok {
 			if replyTo, okNum := s7ToInt64(rawReplyTo); okNum {
@@ -590,6 +610,10 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		return
 	}
 	dup := c.nemesis.DupRate > 0 && c.rng.float64() < c.nemesis.DupRate
+	copies := c.nemesis.DuplicateCopies
+	if copies < 2 {
+		copies = 2
+	}
 	var lat time.Duration
 	if c.nemesis.MaxLatency > 0 {
 		lat = c.rng.durationBetween(c.nemesis.MinLatency, c.nemesis.MaxLatency)
@@ -606,9 +630,11 @@ func (c *s7Cluster) routeMessage(msg s7MaelstromMsg) {
 		c.writeToNode(destNode, raw)
 		c.msgsDelivered.Add(1)
 		if dup {
-			c.msgsDuped.Add(1)
-			c.writeToNode(destNode, raw)
-			c.msgsDelivered.Add(1)
+			for i := 1; i < copies; i++ {
+				c.msgsDuped.Add(1)
+				c.writeToNode(destNode, raw)
+				c.msgsDelivered.Add(1)
+			}
 		}
 	}
 	if lat > 0 {
@@ -771,6 +797,47 @@ func (c *s7Cluster) SendClientRPC(clientID, dest string, body map[string]any, ti
 	case <-t.C:
 		return s7MaelstromMsg{}, fmt.Errorf("RPC msg_id=%d to %s timed out", msgID, dest)
 	case <-ctxDone:
+		return s7MaelstromMsg{}, c.ctx.Ctx.Err()
+	}
+}
+
+// Peer RPCs need not use client in_reply_to. Observe the actual protocol
+// response to a stopped, genuine cluster peer without imposing client framing.
+func (c *s7Cluster) ProbePeerRPC(src, dest, replyType string, body map[string]any, timeout time.Duration) (s7MaelstromMsg, error) {
+	c.mu.Lock()
+	node := c.nodes[dest]
+	source := c.nodes[src]
+	if c.peerProbe != nil || node == nil || !node.alive || source == nil || source.alive {
+		c.mu.Unlock()
+		return s7MaelstromMsg{}, fmt.Errorf("probe requires one stopped source and live destination")
+	}
+	p := &s7PeerProbe{from: dest, to: src, typ: replyType, reply: make(chan s7MaelstromMsg, 1)}
+	c.peerProbe = p
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.peerProbe == p {
+			c.peerProbe = nil
+		}
+		c.mu.Unlock()
+	}()
+	raw, e := json.Marshal(s7MaelstromMsg{Src: src, Dest: dest, Body: body})
+	if e != nil {
+		return s7MaelstromMsg{}, e
+	}
+	c.writeToNode(node, append(raw, '\n'))
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var done <-chan struct{}
+	if c.ctx.Ctx != nil {
+		done = c.ctx.Ctx.Done()
+	}
+	select {
+	case rep := <-p.reply:
+		return rep, nil
+	case <-timer.C:
+		return s7MaelstromMsg{}, fmt.Errorf("no %s from %s", replyType, dest)
+	case <-done:
 		return s7MaelstromMsg{}, c.ctx.Ctx.Err()
 	}
 }

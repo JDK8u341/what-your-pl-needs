@@ -43,15 +43,15 @@ func s77StreamWindow() ChallengeSuite {
 					CustomRun:   s77RunAdversarial,
 				},
 				{
-					Name:               "stress_100k_ooo_events_kill_resume",
+					Name:               "stress_100k_ooo_stream_checkpoint",
 					Category:           "stress",
 					Description:        "10,000 vs 100,000 out-of-order events unbroken vs SIGKILL checkpoint --resume byte-identical match within 64 MiB RSS",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 32 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 32 * mib64,
 						Scaling: &ScalingSpec{
-							MaxRatio:        20.0,
+							MaxRatio:        25.0,
 							SmallCustomRun:  s77MakeStress(10000),
 							MinBaseDuration: 20 * time.Millisecond,
 						},
@@ -223,11 +223,13 @@ func s77MakeStress(nEvents int) func(CustomRunContext) CustomRunResult {
 		_ = s8WriteFile(evPath, s77BuildOOOEvents(nEvents))
 		unbrokenOut := filepath.Join(dir, "unbroken.jsonl")
 		resOut := filepath.Join(dir, "resumed.jsonl")
+		late1 := filepath.Join(dir, "late-unbroken.jsonl")
+		late2 := filepath.Join(dir, "late-resumed.jsonl")
 		ckptDir := filepath.Join(dir, "ckpt")
 
 		o1 := s8RunCLI(ctx, dir, nil, 30*time.Second, "run",
 			"--input", evPath, "--window", "tumbling", "--size-ms", "10000", "--max-ooo-ms", "1500",
-			"--out", unbrokenOut)
+			"--out", unbrokenOut, "--late-out", late1)
 		if o1.ExitCode != 0 {
 			return s8Fail("unbroken stress failed", 1, o1.PeakRSSBytes, time.Since(start), o1)
 		}
@@ -236,7 +238,7 @@ func s77MakeStress(nEvents int) func(CustomRunContext) CustomRunResult {
 		proc, err := s8StartProc(ctx, dir, 30*time.Second, "run",
 			"--input", evPath, "--window", "tumbling", "--size-ms", "10000", "--max-ooo-ms", "1500",
 			"--checkpoint-dir", ckptDir, "--checkpoint-every", "1000",
-			"--out", resOut)
+			"--out", resOut, "--late-out", late2)
 		peak := o1.PeakRSSBytes
 		if err != nil {
 			return s8Fail("start stress kill run failed: "+err.Error(), 1, peak, time.Since(start), o1)
@@ -255,15 +257,17 @@ func s77MakeStress(nEvents int) func(CustomRunContext) CustomRunResult {
 		o3 := s8RunCLI(ctx, dir, nil, 30*time.Second, "run",
 			"--input", evPath, "--window", "tumbling", "--size-ms", "10000", "--max-ooo-ms", "1500",
 			"--checkpoint-dir", ckptDir, "--checkpoint-every", "1000", "--resume",
-			"--out", resOut)
+			"--out", resOut, "--late-out", late2)
 		peak = s7MaxU64(peak, o3.PeakRSSBytes)
 		if o3.ExitCode != 0 {
 			return s8Fail("stress resume failed", 3, peak, time.Since(start), o3)
 		}
-		b1, _ := os.ReadFile(unbrokenOut)
-		b2, _ := os.ReadFile(resOut)
-		if !bytes.Equal(b1, b2) {
-			return s8Fail(fmt.Sprintf("stress unbroken vs resume mismatch (%d vs %d)", len(b1), len(b2)), 3, peak, time.Since(start), o3)
+		for _, pair := range [][2]string{{unbrokenOut, resOut}, {late1, late2}} {
+			a, e1 := os.ReadFile(pair[0])
+			b, e2 := os.ReadFile(pair[1])
+			if e1 != nil || e2 != nil || len(a) == 0 || !bytes.Equal(a, b) {
+				return s8Fail(fmt.Sprintf("nonempty output mismatch: %s vs %s", filepath.Base(pair[0]), filepath.Base(pair[1])), 3, peak, time.Since(start), o3)
+			}
 		}
 		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 3}
 	}

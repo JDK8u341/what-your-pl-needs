@@ -243,7 +243,8 @@ FUNCTION cron_next(spec: CronSpec, tz: TZif, from_epoch: i64, count: int) -> Res
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_tz_and_cron_scale` | (a) `cron-next --expr "0 0 29 2 *" --count 50` from `2000-01-01T00:00:00Z` across `America/New_York` (spans 200+ years including non-leap `2100` & `2200`); (b) Synthetic TZif v2 with `N=500` vs `10N=5,000` transitions + `cron-next --count 100` vs `--count 1000` | Exact verified output lines (SHA-256 match), `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-04`, `DP-05` |
+| `stress_cron_leap_200y` | Cron-next for leap day, count 50, from 2000-01-01 UTC, America/New_York, spanning 200+ years | Exact verified output lines (SHA-256 match), `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-01`, `DP-04`, `DP-05` |
+| `stress_tz_and_cron_scale` | Synthetic TZif v2 N=500 vs 10N=5,000 transitions + cron-next count 100 vs 1000 | Exact verified output lines (SHA-256 match), `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-04`, `DP-05` |
 
 ---
 

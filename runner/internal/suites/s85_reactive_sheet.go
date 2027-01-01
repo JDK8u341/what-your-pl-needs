@@ -159,7 +159,8 @@ func s85RunEarlyCutoff(ctx CustomRunContext) CustomRunResult {
 		return s9Fail(fmt.Sprintf("early cutoff metrics mismatch: recalc=%d cutoffs=%d (want 502, 500)", recalcs, cutoffs), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
 	snaps, _ := m["snapshots"].([]any)
-	c1, _ := snaps[1].(map[string]any)["cells"].(map[string]any)
+	s1, _ := snaps[1].(map[string]any)
+	c1, _ := s1["cells"].(map[string]any)
 	if v, _ := s9ToFloat(c1["C500"]); v != 500 {
 		return s9Fail(fmt.Sprintf("C500=%g want 500", v), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
@@ -194,15 +195,21 @@ func s85RunCyclesAndErrors(ctx CustomRunContext) CustomRunResult {
 		return s9Fail(err.Error(), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
 	snaps, _ := m["snapshots"].([]any)
-	c0, _ := snaps[0].(map[string]any)["cells"].(map[string]any)
+	if len(snaps) != 3 {
+		return s9Fail("missing or extra snapshot", 1, o.PeakRSSBytes, o.Duration, o)
+	}
+	snap, _ := snaps[0].(map[string]any)
+	c0, _ := snap["cells"].(map[string]any)
 	if c0["E1"] != "#DIV/0!" || c0["F1"] != "#REF!" {
 		return s9Fail(fmt.Sprintf("error propagation mismatch: %v", c0), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
-	c1, _ := snaps[1].(map[string]any)["cells"].(map[string]any)
+	s1, _ := snaps[1].(map[string]any)
+	c1, _ := s1["cells"].(map[string]any)
 	if c1["A1"] != "#CYCLE!" || c1["B1"] != "#CYCLE!" || c1["C1"] != "#CYCLE!" {
 		return s9Fail(fmt.Sprintf("cycle detection mismatch: %v", c1), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
-	c2, _ := snaps[2].(map[string]any)["cells"].(map[string]any)
+	s2, _ := snaps[2].(map[string]any)
+	c2, _ := s2["cells"].(map[string]any)
 	if v, _ := s9ToFloat(c2["C1"]); v != 12 {
 		return s9Fail(fmt.Sprintf("cycle recovery mismatch: %v", c2), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
@@ -300,13 +307,17 @@ func s85MakeStress(numCells, numEdits int) func(CustomRunContext) CustomRunResul
 			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		snaps, _ := m["snapshots"].([]any)
-		c0, _ := snaps[0].(map[string]any)["cells"].(map[string]any)
+		if len(snaps) != 1 {
+			return s9Fail("missing or extra snapshot", 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		s0, _ := snaps[0].(map[string]any)
+		c0, _ := s0["cells"].(map[string]any)
 		// Last A1 edit was 51 -> A2=52 -> ... -> A41=52
 		if v, _ := s9ToFloat(c0["A41"]); v != 52 {
 			return s9Fail(fmt.Sprintf("A41=%g want 52", v), 1, o.PeakRSSBytes, o.Duration, o)
 		}
-		recalcs, _ := s9ToInt64(m["final_recalc_count"])
-		if recalcs > int64(numEdits)*100 {
+		recalcs, ok := s9ToInt64(m["final_recalc_count"])
+		if !ok || recalcs < 1 || recalcs > int64(numEdits)*100 {
 			return s9Fail(fmt.Sprintf("recalc explosion: %d", recalcs), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}

@@ -1,6 +1,7 @@
 package suites
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -77,7 +78,8 @@ func TestStage1SuitesStructuralIntegrity(t *testing.T) {
 
 			// Guard Windows CreateProcessW 32,767-char command-line limit (leave generous 6KB headroom).
 			argvLen := len(strings.Join(tc.Argv, " "))
-			if argvLen > 26000 {
+			platformSpecificDeepPath := s.ID == 7 && strings.HasPrefix(tc.Name, "stress_deep_dot_segments_") && runtime.GOOS != "windows"
+			if !platformSpecificDeepPath && argvLen > 26000 {
 				t.Fatalf("suite #%02d/%s argv length %d exceeds safe Windows command-line budget (26000)", s.ID, tc.Name, argvLen)
 			}
 		}

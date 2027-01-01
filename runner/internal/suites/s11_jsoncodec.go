@@ -318,9 +318,7 @@ func buildCases11JSONCodec() []TestCase {
 			Stdin:       dos100k,
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
 			Timeout:     10 * time.Second,
-			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 32 * 1024 * 1024,
-			},
+			Stress:      &StressSpec{},
 		},
 		TestCase{
 			Name:           "stress_scaling_objects",

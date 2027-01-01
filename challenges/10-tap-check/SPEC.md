@@ -219,7 +219,7 @@ FUNCTION finalize_frame(f: ScopeFrame) -> bool:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_100k_points` | 100,000 TAP test points + 2,000 nested subtests (`N=10k` vs `10N=100k`) | Exact summary counts, `PeakRSS <= M_base + 24 MB`, `ScalingRatio <= 15.0`, timeout `30s` | `DP-04`, `DP-06` (streaming parser, zero DOM bloat) |
+| `stress_100k_points` | 100,000 TAP test points + 2,000 nested subtests (`N=10k` vs `10N=100k`) | Exact summary counts, `PeakRSS <= M_base + 24 MiB`, `ScalingRatio <= 15.0`, timeout `30s` | `DP-04`, `DP-06` (streaming parser, zero DOM bloat) |
 
 ---
 

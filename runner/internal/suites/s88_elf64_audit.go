@@ -458,8 +458,10 @@ func s88MakeStress(numSyms int) func(CustomRunContext) CustomRunResult {
 		}
 		defer clean()
 
+		// Use one dynamic symbol table here: the unstripped Gate 1 fixture also
+		// exposes the same bytes through a second .symtab section.
 		p := filepath.Join(dir, "big.elf")
-		_ = s9WriteFile(p, s88BuildELF64(false, 3, true, true, false, true, false, numSyms))
+		_ = s9WriteFile(p, s88BuildELF64(false, 3, true, true, false, true, true, numSyms))
 		o := s9RunCLI(ctx, dir, nil, 25*time.Second, "inspect", p)
 		if o.ExitCode != 0 {
 			return s9Fail("stress inspect failed", 1, o.PeakRSSBytes, o.Duration, o)
@@ -469,8 +471,67 @@ func s88MakeStress(numSyms int) func(CustomRunContext) CustomRunResult {
 			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		syms, _ := m["symbols"].([]any)
-		if len(syms) < numSyms {
-			return s9Fail(fmt.Sprintf("got %d symbols, want >= %d", len(syms), numSyms), 1, o.PeakRSSBytes, o.Duration, o)
+
+		// All generated global symbol payloads and relocation bindings have a
+		// closed-form oracle. Resolve by name: no dependence on JSON output order.
+		symWant := map[string]int{}
+		for i := 0; i < numSyms; i++ {
+			symWant[fmt.Sprintf("sym_%05d", i)] = i
+		}
+		seen := make([]bool, numSyms)
+		special := map[string]bool{}
+		for _, v := range syms {
+			m, _ := v.(map[string]any)
+			nm, _ := m["name"].(string)
+			i, ok := symWant[nm]
+			if !ok {
+				val, vok := s9ToFloat(m["value"])
+				sz, sok := s9ToFloat(m["size"])
+				if (nm == "" || nm == "__libc_start_main" || nm == "__stack_chk_fail") && !special[nm] && vok && sok && val == 0 && sz == 0 && (nm == "" || m["bind"] == "GLOBAL" && m["type"] == "FUNC") {
+					special[nm] = true
+					continue
+				}
+				return s9Fail("unexpected symbol "+nm, 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			val, vok := s9ToFloat(m["value"])
+			sz, sok := s9ToFloat(m["size"])
+			if seen[i] || !vok || !sok || val != float64(0x1000+i*4) || sz != 4 || m["type"] != "FUNC" || m["bind"] != "GLOBAL" {
+				return s9Fail(fmt.Sprintf("incorrect ELF symbol record: %s", nm), 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			seen[i] = true
+		}
+		if !special["__libc_start_main"] || !special["__stack_chk_fail"] {
+			return s9Fail("missing imported ELF symbol", 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		for i, ok := range seen {
+			if !ok {
+				return s9Fail(fmt.Sprintf("missing symbol %d", i), 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			seen[i] = false
+		}
+		rels, _ := m["relocations"].([]any)
+		if len(rels) != numSyms+1 {
+			return s9Fail(fmt.Sprintf("got %d vs %d relocations", len(rels), numSyms+1), 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		var start bool
+		for _, v := range rels {
+			m, _ := v.(map[string]any)
+			nm, _ := m["symbol"].(string)
+			off, a := s9ToFloat(m["offset"])
+			typ, b := s9ToFloat(m["type"])
+			add, c := s9ToFloat(m["addend"])
+			if !a || !b || !c || typ != 8 || add != 0 || m["section"] != ".rela.dyn" {
+				return s9Fail("invalid relocation fields for "+nm, 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			if nm == "__libc_start_main" && off == 0x3000 && !start {
+				start = true
+				continue
+			}
+			i, ok := symWant[nm]
+			if !ok || seen[i] || off != float64(0x4000+8*i) {
+				return s9Fail(fmt.Sprintf("incorrect relocation symbol/offset: %s @ %g", nm, off), 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			seen[i] = true
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}

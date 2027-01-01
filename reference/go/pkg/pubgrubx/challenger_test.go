@@ -3,6 +3,7 @@ package pubgrubx
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -12,13 +13,14 @@ import (
 // after level 1 already narrowed that package partially.
 //
 // Graph:
-//   app@0.1.0 -> a >=1.0.0, c >=1.0.0, p >=1.0.0
-//   a@2.0.0   -> p <3.0.0 || >3.0.0   (allows {1.0.0, 2.0.0, 4.0.0})
-//   a@1.0.0   -> p >=3.0.0             (allows {3.0.0, 4.0.0})
-//   c@1.0.0, c@2.0.0 -> p <=3.0.0, q =1.0.0
-//   p@1.0.0, p@2.0.0 -> q >=2.0.0
-//   p@3.0.0, p@4.0.0 -> (no deps)
-//   q@1.0.0, q@2.0.0 -> (no deps)
+//
+//	app@0.1.0 -> a >=1.0.0, c >=1.0.0, p >=1.0.0
+//	a@2.0.0   -> p <3.0.0 || >3.0.0   (allows {1.0.0, 2.0.0, 4.0.0})
+//	a@1.0.0   -> p >=3.0.0             (allows {3.0.0, 4.0.0})
+//	c@1.0.0, c@2.0.0 -> p <=3.0.0, q =1.0.0
+//	p@1.0.0, p@2.0.0 -> q >=2.0.0
+//	p@3.0.0, p@4.0.0 -> (no deps)
+//	q@1.0.0, q@2.0.0 -> (no deps)
 //
 // Satisfiable solution exists: a=1.0.0, c=2.0.0, p=3.0.0 (or 4.0.0), q=1.0.0!
 // Buggy resolveConflict uses sat.Allowed.Difference(t.allowedSet()) which is empty
@@ -114,5 +116,11 @@ func TestChallengerPubGrub100VersionBacktrackingCliffSATAndUNSAT(t *testing.T) {
 	var cp *ConflictProof
 	if !errors.As(err, &cp) {
 		t.Fatalf("expected *ConflictProof, got %T", err)
+	}
+
+	// Both c major versions exist; neither path alone is a contradiction.
+	// A certificate omitting either parent cannot explain the conflict.
+	if !slices.Equal(cp.RootCausePackages, []string{"a", "app", "b", "c"}) {
+		t.Fatalf("incomplete transitive cause: %v", cp.RootCausePackages)
 	}
 }

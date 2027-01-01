@@ -64,10 +64,10 @@ func s65SuperviseTree() ChallengeSuite {
 					Name:               "stress_high_frequency_crash_storms",
 					Category:           "stress",
 					Description:        "N=200 vs 10N=2000 rapid worker echoes and crashes across nested tree",
-					Timeout:            35 * time.Second,
-					MaxWorkingRSSBytes: 64 * mib64,
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 64 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s65MakeStressRun(200),
@@ -510,22 +510,40 @@ func s65MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 			out := s7StopGracefully(proc, 2*time.Second)
 			return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: err.Error()}
 		}
-		_, _ = setup.Call("tree.configure_root", map[string]any{"strategy": "one_for_one", "max_restarts": 10000, "window_ms": 10000})
-		for s := 0; s < 2; s++ {
-			sid := fmt.Sprintf("sup%d", s)
-			_, _ = setup.Call("tree.add_supervisor", map[string]any{"id": sid, "parent": "root", "strategy": "one_for_one", "max_restarts": 10000, "window_ms": 10000})
-			for w := 0; w < 2; w++ {
-				wid := fmt.Sprintf("w%d_%d", s, w)
-				_, _ = setup.Call("tree.add_worker", map[string]any{"id": wid, "parent": sid, "mailbox_cap": 64, "overflow": "drop_oldest", "mode": "inproc"})
+		failSetup := func(msg string) CustomRunResult {
+			setup.Close()
+			out := s7StopGracefully(proc, 3*time.Second)
+			return CustomRunResult{PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: msg}
+		}
+		if r, e := setup.Call("tree.configure_root", map[string]any{"strategy": "one_for_one", "max_restarts": 10000, "window_ms": 10000}); e != nil || r["ok"] != true {
+			return failSetup(fmt.Sprintf("root config: %v %v", r, e))
+		}
+		var wids []string
+		const clients = 5
+		for sup := 0; sup < clients; sup++ {
+			sid := fmt.Sprintf("sup%d", sup)
+			strategy := "one_for_one"
+			if sup%2 == 1 {
+				strategy = "rest_for_one"
+			}
+			if r, e := setup.Call("tree.add_supervisor", map[string]any{"id": sid, "parent": "root", "strategy": strategy, "max_restarts": 10000, "window_ms": 10000}); e != nil || r["ok"] != true {
+				return failSetup(fmt.Sprintf("add supervisor: %v %v", r, e))
+			}
+			for w := 0; w < 5; w++ {
+				wid := fmt.Sprintf("w%d_%d", sup, w)
+				wids = append(wids, wid)
+				mode := "inproc"
+				if w == 4 {
+					mode = "subproc"
+				}
+				if _, e := setup.Call("tree.add_worker", map[string]any{"id": wid, "parent": sid, "mailbox_cap": 64, "overflow": "drop_oldest", "mode": mode}); e != nil {
+					return failSetup(fmt.Sprintf("add worker %s: %v", wid, e))
+				}
 			}
 		}
 		setup.Close()
-
 		var errs atomic.Int64
 		var wg sync.WaitGroup
-		clients := 4
-		perC := totalOps / clients
-		wids := []string{"w0_0", "w0_1", "w1_0", "w1_1"}
 		for cIdx := 0; cIdx < clients; cIdx++ {
 			wg.Add(1)
 			go func(idx int) {
@@ -536,15 +554,54 @@ func s65MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 					return
 				}
 				defer cl.Close()
-				wid := wids[idx]
-				for i := 0; i < perC; i++ {
+				for i := idx; i < totalOps; i += clients {
 					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+						errs.Add(1)
 						return
 					}
-					if i%10 == 0 {
-						_, _ = cl.Call("worker.send", map[string]any{"id": wid, "op": "CRASH", "payload": "storm"})
-					} else {
-						_, _ = cl.Call("worker.send", map[string]any{"id": wid, "op": "ECHO", "payload": "ok"})
+					iter := i / clients
+					wid := wids[idx*5+(iter%5)]
+					switch iter % 10 {
+					case 0:
+						// Observe a real crash and a restart event before resuming this supervisor.
+						status, e := cl.Call("tree.status", map[string]any{})
+						if e != nil {
+							errs.Add(1)
+							return
+						}
+						nodes, _ := status["nodes"].(map[string]any)
+						node, _ := nodes[wid].(map[string]any)
+						n, ok := s7ToInt64(node["restarts"])
+						if !ok {
+							errs.Add(1)
+							return
+						}
+						r, e := cl.Call("worker.send", map[string]any{"id": wid, "op": "CRASH", "payload": "storm"})
+						if e != nil || r["triggered"] != true || s65WaitNodeRunning(cl, wid, int(n)+1) != nil {
+							errs.Add(1)
+							return
+						}
+						for j := 0; j < 5; j++ {
+							if s65WaitNodeRunning(cl, wids[idx*5+j], 0) != nil {
+								errs.Add(1)
+								return
+							}
+						}
+					case 1:
+						r, e := cl.Call("worker.send", map[string]any{"id": wid, "op": "FLOOD", "count": 20})
+						accepted, valid := s7ToInt64(r["accepted"])
+						rejected, valid2 := s7ToInt64(r["rejected"])
+						if e != nil || !valid || !valid2 || accepted+rejected != 20 {
+							errs.Add(1)
+							return
+						}
+					default:
+						want := fmt.Sprintf("echo-%d", i)
+						r, e := cl.Call("worker.send", map[string]any{"id": wid, "op": "ECHO", "payload": want})
+						if e != nil || r["reply"] != want {
+							errs.Add(1)
+							return
+						}
 					}
 				}
 			}(cIdx)
@@ -570,6 +627,6 @@ func s65MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		if errs.Load() > 0 || !okFinal || out.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("errs=%d okFinal=%v exit=%d", errs.Load(), okFinal, out.ExitCode)}
 		}
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d crash-storm ops across nested tree verified", totalOps)}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d checked ECHO/FLOOD/CRASH ops across 25 mixed workers and 5 supervisors", totalOps)}
 	}
 }

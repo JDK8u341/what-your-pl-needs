@@ -151,8 +151,9 @@ IF arg > u64(cur.remaining()):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_dos_bombs_and_depth` | 10 length-bomb / depth-1000 adversarial CBOR payloads | All cleanly exit `1`, `PeakRSS <= M_base + 24 MiB`, timeout `10s` | `DP-08` (no OOM allocation before bounds check) |
-| `stress_scaling_20k` | CBOR array of $N = 2{,}000$ vs $10N = 20{,}000$ mixed maps via `encode --canonical` + `decode` | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-05`, `DP-08` |
+| `stress_dos_depth_1000` | 10 length-bomb / depth-1000 adversarial CBOR payloads | All cleanly exit `1`, `PeakRSS <= M_base + 24 MiB`, timeout `10s` | `DP-08` (no OOM allocation before bounds check) |
+| `stress_scaling_20k` | Canonical encode N=2,000 vs 10N=20,000 mixed maps | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-05`, `DP-08` |
+| `stress_scaling_20k_decode` | Decode N=2,000 vs 10N=20,000 canonical mixed maps | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-05`, `DP-08` |
 
 ---
 

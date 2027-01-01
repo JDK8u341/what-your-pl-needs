@@ -148,3 +148,26 @@ func TestChallengerThreeValuedNullTruthTable(t *testing.T) {
 		t.Fatalf("LEFT JOIN WHERE r.v IS NULL got %+v err=%v", ljWhereNull, err)
 	}
 }
+
+func TestOrderByNonProjectedColumns(t *testing.T) {
+	cat, err := OpenCatalog(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cat.Close()
+	ex := NewExecutor(cat)
+	if _, err := ex.ExecuteAll("CREATE TABLE a(id INT PRIMARY KEY,k INT);CREATE TABLE b(id INT PRIMARY KEY,k INT,v INT);INSERT INTO a VALUES(1,1);INSERT INTO b VALUES(9,1,100),(2,1,200);"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := ex.ExecuteAll("SELECT a.id,b.v FROM a JOIN b ON a.k=b.k ORDER BY a.id,b.id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r) != 1 || len(r[0].Rows) != 2 || len(r[0].Rows[0]) != 2 || r[0].Rows[0][1].I64 != 200 || r[0].Rows[1][1].I64 != 100 {
+		t.Fatalf("hidden sort values/order leaked or wrong: %+v", r)
+	}
+	q, e := ex.ExecuteAll("SELECT v FROM b ORDER BY id DESC LIMIT 1")
+	if e != nil || len(q) != 1 || len(q[0].Rows) != 1 || len(q[0].Rows[0]) != 1 || q[0].Rows[0][0].I64 != 100 {
+		t.Fatalf("hidden sort limit: %+v %v", q, e)
+	}
+}

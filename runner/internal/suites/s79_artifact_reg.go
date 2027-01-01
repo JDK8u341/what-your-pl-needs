@@ -51,10 +51,10 @@ func s79ArtifactReg() ChallengeSuite {
 					Name:               "stress_10mb_chunked_concurrent_gc",
 					Category:           "stress",
 					Description:        "1 MiB vs 10 MiB concurrent multi-chunk uploads, rapid atomic tag flips, and concurrent online GC",
-					Timeout:            55 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s79MakeStress(1),
@@ -390,7 +390,7 @@ func s79MakeStress(totalMB int) func(CustomRunContext) CustomRunResult {
 
 		// Stream totalMB blobs (1 MiB each) concurrently alongside GC sweeps & tag flips!
 		var wg sync.WaitGroup
-		errCh := make(chan error, totalMB+2)
+		errCh := make(chan error, totalMB+4)
 		for i := 0; i < totalMB; i++ {
 			wg.Add(1)
 			go func(idx int) {
@@ -402,6 +402,18 @@ func s79MakeStress(totalMB int) func(CustomRunContext) CustomRunResult {
 					return
 				}
 				man := []byte(fmt.Sprintf(`{"schemaVersion":1,"layers":[{"digest":"sha256:%s","size":1048576}]}`, dig))
+				// Keep a stable manifest per blob in addition to racing mutable tags.
+				pin, _ := http.NewRequest("PUT", base+fmt.Sprintf("/v2/manifests/stress/pin-%d", idx), bytes.NewReader(man))
+				pr, e := cl.Do(pin)
+				if e != nil {
+					errCh <- e
+					return
+				}
+				_ = pr.Body.Close()
+				if pr.StatusCode != 201 {
+					errCh <- fmt.Errorf("pin status %d", pr.StatusCode)
+					return
+				}
 				rm, _ := http.NewRequest("PUT", base+fmt.Sprintf("/v2/manifests/stress/tag-%d", idx%2), bytes.NewReader(man))
 				resp, err := cl.Do(rm)
 				if err != nil {
@@ -421,8 +433,14 @@ func s79MakeStress(totalMB int) func(CustomRunContext) CustomRunResult {
 			for j := 0; j < 3; j++ {
 				time.Sleep(15 * time.Millisecond)
 				r, err := cl.Post(base+"/v2/_gc", "application/json", nil)
-				if err == nil {
-					_ = r.Body.Close()
+				if err != nil {
+					errCh <- err
+					return
+				}
+				_ = r.Body.Close()
+				if r.StatusCode != 200 {
+					errCh <- fmt.Errorf("GC status %d", r.StatusCode)
+					return
 				}
 			}
 		}()
@@ -436,6 +454,22 @@ func s79MakeStress(totalMB int) func(CustomRunContext) CustomRunResult {
 			}
 		}
 
+		for i := 0; i < totalMB; i++ {
+			payload := bytes.Repeat([]byte{byte('A' + i%26)}, 1<<20)
+			want := sha256.Sum256(payload)
+			resp, err := cl.Get(fmt.Sprintf("%s/v2/blobs/sha256:%x", base, want))
+			if err != nil {
+				_ = s7StopGracefully(proc, 2*time.Second)
+				return CustomRunResult{Message: err.Error()}
+			}
+			hash := sha256.New()
+			n, re := io.Copy(hash, resp.Body)
+			resp.Body.Close()
+			if re != nil || resp.StatusCode != 200 || n != int64(len(payload)) || !bytes.Equal(hash.Sum(nil), want[:]) {
+				_ = s7StopGracefully(proc, 2*time.Second)
+				return CustomRunResult{Message: fmt.Sprintf("reachable blob %d corrupted by concurrent publish/GC", i)}
+			}
+		}
 		if cnt := s8CountDirFiles(filepath.Join(dataDir, "uploads")); cnt != 0 {
 			cl.CloseIdleConnections()
 			_ = s7StopGracefully(proc, 2*time.Second)

@@ -47,6 +47,7 @@ Default `--max-series 4096`. Unknown flags or `--max-series < 1` → diagnostic 
    - `POST /api/v1/metrics/ingest` (accepts OpenMetrics text with `# TYPE ... counter|gauge|histogram`, escaped label values `\"`, `\n`, `\\`, timestamps, `+Inf` buckets).
    - `POST /api/v1/scrape` (`{"target": "http://127.0.0.1:<port>/metrics"}`) — scrapes target via `#53 httpclientx`.
    - **Cardinality Guard**: Once distinct series count reaches `--max-series`, new unseen label sets are rejected/counted or folded into a bounded `__cardinality_overflow__` sentinel series (`dropped_series_total` incremented) so memory stays bounded!
+   - A successful metrics ingest returns JSON including integer `series_count` (including a separately tracked overflow sentinel, if used) and cumulative `dropped_series_total` so clients can observe the cap.
    - `GET /api/v1/query?expr=<EXPR>`:
      - Supports `rate(metric{label="val"}[window])` (Counter Reset-aware piecewise delta summation divided by `window_sec`) and `histogram_quantile(0.95, rate(metric_bucket[window]))` (linear interpolation within target bucket, accurate to `< 1e-4`).
 2. **Distributed Tracing (`W3C Trace Context`)**:

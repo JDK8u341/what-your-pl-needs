@@ -103,6 +103,7 @@ type CustomSubcall struct {
 
 // CustomRunContext provides harness primitives to custom protocol/cluster/PTY/FFI test cases.
 type CustomRunContext struct {
+	SoakSeconds    int
 	Ctx            context.Context
 	BaseCmd        []string
 	WorkDir        string

@@ -155,7 +155,7 @@ FUNCTION eval_expr(expr: Bytes, env_lookup, strict: bool) -> Result<Bytes, Error
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_rss_20mb` | 20 MB template with 200,000 `${VAR}` expansions | `PeakRSS <= M_base + 24 MB`, timeout `30s` | `DP-06` (streaming expansion) |
+| `stress_rss_20mb` | 20 MB template with 200,000 `${VAR}` expansions | `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming expansion) |
 | `stress_scaling` | $N = 20{,}000$ vs $10N = 200{,}000$ substitutions | `ScalingRatio <= 15.0`, timeout `30s` | `DP-01` (no quadratic concat) |
 
 ---

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -65,34 +66,110 @@ func s95FindByID(frames []map[string]any, id float64) (map[string]any, bool) {
 	return nil, false
 }
 
-func s95MakeStress(nEdits int) func(CustomRunContext) CustomRunResult {
+func s95MakeStress(files int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		dir, clean, err := s8MakeDir(ctx, "s95-stress")
-		if err != nil {
-			return CustomRunResult{Message: err.Error()}
+		dir, clean, e := s8MakeDir(ctx, "s95-stress")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
 		defer clean()
 		var in bytes.Buffer
-		in.Write(s95Frame(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
-		in.Write(s95Frame(`{"jsonrpc":"2.0","method":"initialized","params":{}}`))
-		in.Write(s95Frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///s.ml","version":1,"text":"let base = 0\nlet x = base\n"}}}`))
-		for i := 0; i < nEdits; i++ {
-			in.Write(s95Frame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///s.ml","version":%d},"contentChanges":[{"range":{"start":{"line":0,"character":11},"end":{"line":0,"character":12}},"text":"1"}]}}`, i+2)))
+		write := func(obj map[string]any) {
+			obj["jsonrpc"] = "2.0"
+			b, _ := json.Marshal(obj)
+			in.Write(s95Frame(string(b)))
 		}
-		in.Write(s95Frame(`{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///s.ml"},"position":{"line":1,"character":4}}}`))
-		in.Write(s95Frame(`{"jsonrpc":"2.0","id":3,"method":"shutdown"}`))
-		in.Write(s95Frame(`{"jsonrpc":"2.0","method":"exit"}`))
-
+		write(map[string]any{"method": "initialize", "id": 1, "params": map[string]any{}})
+		write(map[string]any{"method": "initialized", "params": map[string]any{}})
+		uri := func(i int) string { return fmt.Sprintf("file:///w%03d.ml", i) }
+		sym := func(i int) string { return fmt.Sprintf("probe_%03d", i) }
+		vals := make([]string, files)
+		for i := 0; i < files; i++ {
+			var src strings.Builder
+			vals[i] = "0"
+			fmt.Fprintf(&src, "let %s = 0\n", sym(i))
+			// Twenty source lines per open document (2,000 in the large fixture).
+			for j := 1; j < 20; j++ {
+				fmt.Fprintf(&src, "let keep_%03d_%02d = %d\n", i, j, j)
+			}
+			write(map[string]any{"method": "textDocument/didOpen", "params": map[string]any{"textDocument": map[string]any{"uri": uri(i), "version": 1, "text": src.String()}}})
+		}
+		for j := 0; j < 200; j++ {
+			i := j % files
+			r := j / files
+			value := "true"
+			if (r+i)%2 != 0 {
+				value = "123"
+			}
+			start := len("let " + sym(i) + " = ")
+			rng := map[string]any{"start": map[string]int{"line": 0, "character": start}, "end": map[string]int{"line": 0, "character": start + len(vals[i])}}
+			write(map[string]any{"method": "textDocument/didChange", "params": map[string]any{"textDocument": map[string]any{"uri": uri(i), "version": r + 2}, "contentChanges": []any{map[string]any{"range": rng, "text": value}}}})
+			vals[i] = value
+		}
+		for i := 0; i < files; i++ {
+			params := map[string]any{"textDocument": map[string]any{"uri": uri(i)}, "position": map[string]int{"line": 0, "character": 7}}
+			write(map[string]any{"method": "textDocument/hover", "id": 1000 + 2*i, "params": params})
+			write(map[string]any{"method": "textDocument/completion", "id": 1001 + 2*i, "params": params})
+		}
+		write(map[string]any{"method": "shutdown", "id": 2})
+		write(map[string]any{"method": "exit"})
 		out := s8RunCLI(ctx, dir, in.Bytes(), s7CtxRemaining(ctx, 45*time.Second), "--stdio")
+		fail := func(msg string) CustomRunResult { return s8Fail(msg, 1, out.PeakRSSBytes, out.Duration, out) }
 		if out.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("lsp stress exit=%d", out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
+			return fail(fmt.Sprintf("LSP exit %d", out.ExitCode))
 		}
-		frames, err := s95ParseFrames(out.Stdout)
-		if err != nil {
-			return s8Fail("parse lsp frames: "+err.Error(), 1, out.PeakRSSBytes, out.Duration, out)
+		frames, e := s95ParseFrames(out.Stdout)
+		if e != nil {
+			return fail(e.Error())
 		}
-		if _, ok := s95FindByID(frames, 2); !ok {
-			return s8Fail("missing hover response id=2", 1, out.PeakRSSBytes, out.Duration, out)
+		latest := map[string][]any{}
+		for _, f := range frames {
+			if f["method"] == "textDocument/publishDiagnostics" {
+				p, _ := f["params"].(map[string]any)
+				u, _ := p["uri"].(string)
+				if ds, ok := p["diagnostics"].([]any); ok {
+					latest[u] = ds
+				}
+			}
+		}
+		for i := 0; i < files; i++ {
+			u := uri(i)
+			if d, ok := latest[u]; !ok || len(d) != 0 {
+				return fail(fmt.Sprintf("%s final diagnostics not empty or missing: %v", u, d))
+			}
+			h, ok := s95FindByID(frames, float64(1000+2*i))
+			if !ok {
+				return fail("missing hover: " + u)
+			}
+			result, _ := h["result"].(map[string]any)
+			content, _ := json.Marshal(result["contents"])
+			typ := "int"
+			if vals[i] == "true" {
+				typ = "bool"
+			}
+			if !regexp.MustCompile(`\b` + typ + `\b`).Match(content) {
+				return fail(fmt.Sprintf("%s expected hover %s, got %s", u, typ, content))
+			}
+			c, ok := s95FindByID(frames, float64(1001+2*i))
+			if !ok {
+				return fail("missing completion: " + u)
+			}
+			items, ok := c["result"].([]any)
+			if !ok {
+				v, _ := c["result"].(map[string]any)
+				items, _ = v["items"].([]any)
+			}
+			found := false
+			for _, v := range items {
+				item, _ := v.(map[string]any)
+				if item["label"] == sym(i) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fail(fmt.Sprintf("%s missing completion for %s", u, sym(i)))
+			}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 	}
@@ -159,6 +236,8 @@ func s95Cases() []TestCase {
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///main.ml"},"position":{"line":1,"character":21}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":3,"method":"textDocument/definition","params":{"textDocument":{"uri":"file:///main.ml"},"position":{"line":0,"character":15}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":4,"method":"textDocument/formatting","params":{"textDocument":{"uri":"file:///mod.ml"},"options":{"tabSize":2,"insertSpaces":true}}}`))
+				in.Write(s95Frame(`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///prefix.ml","version":1,"text":"let make_local x = x + 1\nlet y = ma"}}}`))
+				in.Write(s95Frame(`{"jsonrpc":"2.0","id":6,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///prefix.ml"},"position":{"line":1,"character":10}}}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","id":5,"method":"shutdown"}`))
 				in.Write(s95Frame(`{"jsonrpc":"2.0","method":"exit"}`))
 
@@ -174,9 +253,27 @@ func s95Cases() []TestCase {
 				if !ok {
 					return s8Fail("missing completion id=2", 1, out.PeakRSSBytes, out.Duration, out)
 				}
-				compRaw, _ := json.Marshal(comp)
-				if !strings.Contains(string(compRaw), "make_num") {
-					return s8Fail("completion missing make_num: "+string(compRaw), 1, out.PeakRSSBytes, out.Duration, out)
+				has := func(f map[string]any, name string) bool {
+					var v struct {
+						Items []struct {
+							Label  string
+							Kind   int
+							Detail string
+						}
+					}
+					if !s95TypedResult(f, &v) {
+						return false
+					}
+					for _, i := range v.Items {
+						if i.Label == name && i.Kind > 0 && i.Detail != "" {
+							return true
+						}
+					}
+					return false
+				}
+				pref, ok := s95FindByID(frames, 6)
+				if !has(comp, "make_num") || !ok || !has(pref, "make_local") {
+					return s8Fail("completion missing typed member/prefix candidate", 1, out.PeakRSSBytes, out.Duration, out)
 				}
 				def, ok := s95FindByID(frames, 3)
 				if !ok {
@@ -243,16 +340,18 @@ func s95Cases() []TestCase {
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 			},
 		},
+		{Name: "lsp_utf16_emoji_didchange_and_crossfile_def", Category: CategoryConformance, Description: "Validate every one of 15 incremental post-emoji edits and exact diagnostic, hover, definition and formatting coordinates", Timeout: 15 * time.Second, CustomRun: s95UTF16Edits},
+		{Name: "lsp_drip_framing_and_exit_without_shutdown", Category: CategoryAdversarial, Description: "Drip single-byte LSP frames and coalesce notifications before exit without shutdown", Timeout: 15 * time.Second, CustomRun: s95Drip},
 		{
-			Name:        "stress_lsp_5k_incremental_edits",
+			Name:        "stress_workspace_200_incremental_edits",
 			Category:    CategoryStress,
-			Description: "Process 5,000 incremental didChange events vs 500 with linear scaling",
+			Description: "Apply 200 ranged edits in 10 vs 100 open documents and verify final diagnostics, hover and completion",
 			Timeout:     45 * time.Second,
-			CustomRun:   s95MakeStress(5000),
+			CustomRun:   s95MakeStress(100),
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 48 * mib64,
 				Scaling: &ScalingSpec{
-					SmallCustomRun: s95MakeStress(500),
+					SmallCustomRun: s95MakeStress(10),
 					MaxRatio:       25.0,
 				},
 			},

@@ -168,6 +168,7 @@ func cmdRun(args []string, defaultOnly string, reg *suites.Registry, stdout, std
 	only := fs.String("only", defaultOnly, "Challenge selector (e.g. 1,2,3 or 1-10 or mininl)")
 	reportPath := fs.String("report", "", "Write JSON evaluation report to this path")
 	reproDir := fs.String("repro-dir", ".wypn-repro", "Directory to write failure reproduction bundles (empty disables)")
+	soakSeconds := fs.Int("soak-seconds", 30, "Large #100 soak duration: 30 or 60 seconds (small case: 5 seconds)")
 	skipStress := fs.Bool("skip-stress", false, "Skip Gate 2 stress / design-pressure cases")
 	noColor := fs.Bool("no-color", false, "Disable ANSI color codes in terminal report")
 	verbose := fs.Bool("verbose", false, "Print per-case execution logs")
@@ -179,6 +180,10 @@ func cmdRun(args []string, defaultOnly string, reg *suites.Registry, stdout, std
 		return 2
 	}
 
+	if *soakSeconds != 30 && *soakSeconds != 60 {
+		fmt.Fprintln(stderr, "wypn: --soak-seconds must be 30 or 60")
+		return 2
+	}
 	cfg, err := config.LoadFile(*configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "wypn: %v\n", err)
@@ -201,9 +206,9 @@ func cmdRun(args []string, defaultOnly string, reg *suites.Registry, stdout, std
 	}
 	runner := harness.NewRunner(cfg, harness.RunOptions{
 		ReproDir:   *reproDir,
-		SkipStress: *skipStress,
-		Verbose:    *verbose,
-		LogWriter:  logW,
+		SkipStress: *skipStress, SoakSeconds: *soakSeconds,
+		Verbose:   *verbose,
+		LogWriter: logW,
 	})
 
 	runRes := runner.RunAll(context.Background(), selected)

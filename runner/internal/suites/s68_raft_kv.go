@@ -2,7 +2,12 @@ package suites
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -51,7 +56,7 @@ func s68RaftKV() ChallengeSuite {
 					Name:               "stress_5node_partition_linearizability",
 					Category:           "stress",
 					Description:        "5-node Raft N=80 vs 10N=800 concurrent reads/writes/CAS under partitions & leader kills checked with Wing-Gong CheckLinearizability",
-					Timeout:            45 * time.Second,
+					Timeout:            60 * time.Second,
 					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 48 * mib64,
@@ -81,9 +86,6 @@ func s68FindLeader(cl *s7Cluster, nodes []string, timeout time.Duration) (string
 		return cl.SendClientRPC("c1", n, map[string]any{"type": typ}, min(remaining, 500*time.Millisecond))
 	}
 	for time.Now().Before(deadline) && (cl.ctx.Ctx == nil || cl.ctx.Ctx.Err() == nil) {
-		for _, n := range nodes {
-			_, _ = call(n, "tick")
-		}
 		var bestLeader string
 		var bestTerm int64
 		for _, n := range nodes {
@@ -283,8 +285,8 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 		}
 	}
 
-	// Perform 300 writes so snapshot compacts multiple times (threshold=50)
-	for i := 0; i < 300; i++ {
+	// Perform the documented 600 writes so snapshot compacts multiple times (threshold=50)
+	for i := 0; i < 600; i++ {
 		if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 			break
 		}
@@ -300,10 +302,10 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 	}
 
 	// Check leader compacted snapshot & bounded WAL
-	ls, _ := cl.SendClientRPC("c1", leader, map[string]any{"type": "raft_status"}, 2*time.Second)
+	ls, statusErr := cl.SendClientRPC("c1", leader, map[string]any{"type": "raft_status"}, 2*time.Second)
 	snapIdx, _ := s7ToInt64(ls.Body["last_included_index"])
-	walBytes, _ := s7ToInt64(ls.Body["wal_bytes"])
-	if snapIdx < 100 || walBytes > 64*1024 {
+	walBytes, walOK := s7ToInt64(ls.Body["wal_bytes"])
+	if statusErr != nil || !walOK || walBytes < 0 || snapIdx < 200 || walBytes > 64*1024 {
 		st := cl.Stats()
 		return CustomRunResult{Passed: false, PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("compaction failed snapIdx=%d walBytes=%d", snapIdx, walBytes)}
 	}
@@ -322,7 +324,7 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 		if err == nil {
 			li, _ := s7ToInt64(stMsg.Body["last_included_index"])
 			la, _ := s7ToInt64(stMsg.Body["last_applied"])
-			if li > 0 && la >= 299 {
+			if li > 0 && la >= 599 {
 				lagSnap = li
 				break
 			}
@@ -334,7 +336,7 @@ func s68RunSnapshotCatchup(ctx CustomRunContext) CustomRunResult {
 	if lagSnap == 0 {
 		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("%s did not receive InstallSnapshot within 8s", lagger)}
 	}
-	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("300 writes compacted (snapIdx=%d wal=%dB) & InstallSnapshot caught up %s (snapIdx=%d)", snapIdx, walBytes, lagger, lagSnap)}
+	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("600 writes compacted (snapIdx=%d wal=%dB) & InstallSnapshot caught up %s (snapIdx=%d)", snapIdx, walBytes, lagger, lagSnap)}
 }
 
 func s68RunAdversarial(ctx CustomRunContext) CustomRunResult {
@@ -364,20 +366,79 @@ func s68RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	missCode, _ := s7ToInt64(rMiss.Body["code"])
 	rFoll, _ := cl.SendClientRPC("c1", follower, map[string]any{"type": "write", "key": "x", "value": int64(1)}, 2*time.Second)
 	follCode, _ := s7ToInt64(rFoll.Body["code"])
-
+	if rFoll.Body["type"] == "write_ok" {
+		rep, e := cl.SendClientRPC("c1", leader, map[string]any{"type": "read", "key": "x"}, 2*time.Second)
+		v, ok := s7ToInt64(rep.Body["value"])
+		if e != nil || rep.Body["type"] != "read_ok" || !ok || v != 1 {
+			return CustomRunResult{Message: fmt.Sprintf("forwarded follower write not visible: %v err=%v", rep.Body, e)}
+		}
+	}
 	_, _ = cl.SendClientRPC("c1", leader, map[string]any{"type": "write", "key": "x", "value": int64(10)}, 2*time.Second)
 	rCasFail, _ := cl.SendClientRPC("c1", leader, map[string]any{"type": "cas", "key": "x", "from": int64(99), "to": int64(20)}, 2*time.Second)
 	casCode, _ := s7ToInt64(rCasFail.Body["code"])
 
-	// Stale term vote request
-	staleRV, _ := cl.SendClientRPC("n99", leader, map[string]any{"type": "request_vote", "term": term - 1, "candidate_id": "n99", "last_log_index": int64(0), "last_log_term": int64(0)}, 2*time.Second)
-	_ = staleRV
+	// Stop an actual follower and inject one stale-term vote RPC bearing its
+	// real identity. A vote response is peer traffic, not a client RPC.
+	if _, e := cl.CrashNode(follower); e != nil {
+		return CustomRunResult{Message: e.Error()}
+	}
+	staleRV, staleErr := cl.ProbePeerRPC(follower, leader, "request_vote_resp", map[string]any{"type": "request_vote", "term": term - 1, "candidate_id": follower, "last_log_index": int64(0), "last_log_term": int64(0)}, 2*time.Second)
+	vote, valid := staleRV.Body["vote_granted"].(bool)
+	replyTerm, validTerm := s7ToInt64(staleRV.Body["term"])
+	if staleErr != nil || !valid || vote || !validTerm || replyTerm < term {
+		return CustomRunResult{Message: fmt.Sprintf("stale-term peer vote was not explicitly denied: %v err=%v", staleRV.Body, staleErr)}
+	}
+	// The #47 public WAL record format has .wal segments. When the chosen
+	// implementation exposes that format, inject a genuinely torn record
+	// into the inactive follower and check it can rejoin. Do not assume a
+	// private storage path or impose one on other valid implementations.
+	dir := filepath.Join(cl.workDir, "node_"+follower)
+	wal, e := s68LastPublicWAL(dir)
+	if e != nil {
+		return CustomRunResult{Message: e.Error()}
+	}
+	tailChecked := false
+	if wal != "" {
+		f, e := os.OpenFile(wal, os.O_WRONLY|os.O_APPEND, 0)
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		_, e = f.Write([]byte{0xDE, 0xAD, 0xBE, 0xEF, 0, 0, 0})
+		closeErr := f.Close()
+		if e != nil || closeErr != nil {
+			return CustomRunResult{Message: fmt.Sprintf("torn WAL append: %v %v", e, closeErr)}
+		}
+		if e = cl.RestartNode(follower); e != nil {
+			return CustomRunResult{Message: fmt.Sprintf("torn-tail restart: %v", e)}
+		}
+		if _, e = s68Checkpoint(cl, nodes, 6, true); e != nil {
+			return CustomRunResult{Message: fmt.Sprintf("cluster after torn-tail restart: %v", e)}
+		}
+		// Force a quorum containing the revived follower.
+		cl.SetPartitions([][]string{{leader, follower}, s68OtherNodes(nodes, leader, follower)})
+		if _, e = s68Checkpoint(cl, []string{leader, follower}, 7, true); e != nil {
+			return CustomRunResult{Message: fmt.Sprintf("recovered follower quorum: %v", e)}
+		}
+		cl.SetPartitions(nil)
+		if _, e = cl.CrashNode(follower); e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		recovered, e := os.ReadFile(wal)
+		if e != nil && !os.IsNotExist(e) {
+			return CustomRunResult{Message: e.Error()}
+		}
+		if e == nil && !s68PublicWALValid(recovered) {
+			return CustomRunResult{Message: "torn public WAL segment still contains malformed tail after recovery"}
+		}
+		tailChecked = true
+	}
+
 	_ = cl.Close()
 	st := cl.Stats()
-	if missCode != 20 || follCode != 11 || casCode != 22 {
-		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("expected miss=20(%d) foll=11(%d) cas=22(%d)", missCode, follCode, casCode)}
+	if rMiss.Body["type"] != "error" || missCode != 20 || (rFoll.Body["type"] != "write_ok" && (rFoll.Body["type"] != "error" || follCode != 11)) || rCasFail.Body["type"] != "error" || casCode != 22 {
+		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("expected miss=20(%d) follower temporarily unavailable or write_ok (%d) cas=22(%d)", missCode, follCode, casCode)}
 	}
-	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "adversarial Raft codes (20, 11, 22) verified"}
+	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: fmt.Sprintf("adversarial Raft codes, forwarding allowance and stale-term vote denial verified; public #47 WAL torn-tail exercise=%v", tailChecked)}
 }
 
 // s68LeaderTracker serializes failover discovery across the concurrent clients.
@@ -409,4 +470,46 @@ func (t *s68LeaderTracker) after(epoch uint64, outcome s7HistoryOutcome) {
 		t.node = leader
 	}
 	t.epoch++
+}
+
+// Find a valid #47-format segment using the public CRC framing. Non-WAL
+// artifacts and differently formatted private persistence are not targets.
+func s68LastPublicWAL(dir string) (string, error) {
+	var last string
+	e := filepath.WalkDir(dir, func(path string, d os.DirEntry, e error) error {
+		if e != nil {
+			return e
+		}
+		if d.IsDir() || !strings.HasSuffix(d.Name(), ".wal") {
+			return nil
+		}
+		b, e := os.ReadFile(path)
+		if e != nil {
+			return e
+		}
+		if len(b) < 21 {
+			return nil
+		}
+
+		if s68PublicWALValid(b) && (last == "" || path > last) {
+			last = path
+		}
+		return nil
+	})
+	return last, e
+}
+
+func s68PublicWALValid(b []byte) bool {
+	for off := 0; off < len(b); {
+		if len(b)-off < 21 {
+			return false
+		}
+		k, v := uint64(binary.BigEndian.Uint32(b[off+12:off+16])), uint64(binary.BigEndian.Uint32(b[off+16:off+20]))
+		n := uint64(21) + k + v
+		if n > uint64(len(b)-off) || binary.BigEndian.Uint32(b[off:off+4]) != crc32.ChecksumIEEE(b[off+4:off+int(n)]) {
+			return false
+		}
+		off += int(n)
+	}
+	return true
 }

@@ -115,7 +115,7 @@ FUNCTION merge_versions(versions: Array<(Val, VC)>) -> Array<(Val, VC)>:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_10k_ring_quorum_merkle` | 5-node cluster via `FaultProxy` loading `N = 1,000` vs `10N = 10,000` keys, running quorum reads/writes, 1-node scale-out, and 3-key Merkle anti-entropy repair | CV `< 15%`, migration `< 25%`, Merkle bytes `< 5%`, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-01`, `DP-10`, `DP-11`, `DP-13` |
+| `stress_5node_concurrent_quorum_and_handoff` | 5-node cluster via `FaultProxy` loading `N = 1,000` vs `10N = 10,000` keys, running quorum reads/writes, 1-node scale-out, and 3-key Merkle anti-entropy repair | CV `< 15%`, migration `< 25%`, Merkle bytes `< 5%`, `PeakRSS <= M_base + 48 MiB`/node, `ScalingRatio <= 25.0`, timeout `60s` | `DP-01`, `DP-10`, `DP-11`, `DP-13` |
 
 ---
 

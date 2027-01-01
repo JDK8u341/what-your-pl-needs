@@ -164,7 +164,7 @@ FUNCTION finish_request(r: RouteState, is_probe: bool, success: bool, now_ms: i6
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_concurrent_half_open_and_bulkhead` | `N = 100` vs `10N = 1,000` mixed requests across healthy, rate-limited, blackholed, and recovering routes with repeated virtual-clock `Half-Open` 50-way storms | Zero upstream probe leaks (`probe_count == 1` per cycle), 100% healthy route success, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-09`, `DP-10` |
+| `stress_concurrent_half_open_and_bulkhead` | `N = 100` vs `10N = 1,000` healthy requests concurrent with 2 vs 20 virtual-clock `Half-Open` 50-way storms, each also checking one admitted/one rate-limited request and a saturated blackholed bulkhead | Zero upstream probe leaks (`probe_count == 1` per cycle), 100% healthy route success, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-09`, `DP-10` |
 
 ---
 

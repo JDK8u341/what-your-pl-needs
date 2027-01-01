@@ -623,6 +623,21 @@ func (n *Node) handleMessage(env MaelstromEnvelope) {
 						n.send(child, gb)
 					}
 				}
+			} else {
+				// A newly reconciled batch is useful to one deterministic ring
+				// neighbor beyond the sender. Forward the batch, not each item,
+				// and only on first receipt, so cycles cannot amplify duplicates.
+				for step := 1; step < len(n.nodeIDs); step++ {
+					peer := n.nodeIDs[(n.selfIdx+step)%len(n.nodeIDs)]
+					if peer == n.nodeID || peer == env.Src {
+						continue
+					}
+					gb := jsonx.ObjectVal()
+					gb.ObjSet("type", jsonx.StringVal("gossip"))
+					gb.ObjSet("msgs", jsonx.ArrayVal(newly))
+					n.send(peer, gb)
+					break
+				}
 			}
 		}
 
@@ -639,6 +654,13 @@ func (n *Node) handleMessage(env MaelstromEnvelope) {
 			return
 		}
 		n.dirtyTicks = 3
+		// When the inventory fits a small bounded message, reconcile it in one
+		// exchange instead of waiting for a digest/pull round trip. Both larger
+		// and smaller peers can send missing entries immediately.
+		if hv, ok := env.Body.ObjGet("have"); ok && hv.Kind == jsonx.KindArray {
+			n.reconcileHaveLocked(env.Src, env.Body)
+			return
+		}
 		if int(peerCount) <= n.seen.Len() {
 			// Ask peer what keys it has so we only send missing ones, OR if small just send missing!
 			// Wait: sending our seen keys list or requesting peer's keys?
@@ -654,42 +676,7 @@ func (n *Node) handleMessage(env MaelstromEnvelope) {
 		}
 
 	case "gossip_pull":
-		haveSet := mapx.NewStringMap[bool]()
-		if hv, okH := env.Body.ObjGet("have"); okH && hv.Kind == jsonx.KindArray {
-			for _, el := range hv.Arr {
-				if el.Kind == jsonx.KindString {
-					haveSet.Put(el.Str, true)
-				}
-			}
-		}
-		var forPeer []*jsonx.Value
-		var missingFromMe []string
-		n.seen.ForEach(func(k string, ent seenEntry) {
-			if !haveSet.Has(k) {
-				forPeer = append(forPeer, ent.val)
-			}
-		})
-		haveSet.ForEach(func(k string, _ bool) {
-			if !n.seen.Has(k) {
-				missingFromMe = append(missingFromMe, k)
-			}
-		})
-		if len(forPeer) > 0 {
-			gb := jsonx.ObjectVal()
-			gb.ObjSet("type", jsonx.StringVal("gossip"))
-			gb.ObjSet("msgs", jsonx.ArrayVal(forPeer))
-			n.send(env.Src, gb)
-		}
-		if len(missingFromMe) > 0 {
-			req := jsonx.ObjectVal()
-			req.ObjSet("type", jsonx.StringVal("gossip_need"))
-			arr := make([]*jsonx.Value, len(missingFromMe))
-			for i, k := range missingFromMe {
-				arr[i] = jsonx.StringVal(k)
-			}
-			req.ObjSet("keys", jsonx.ArrayVal(arr))
-			n.send(env.Src, req)
-		}
+		n.reconcileHaveLocked(env.Src, env.Body)
 
 	case "gossip_need":
 		var out []*jsonx.Value
@@ -799,6 +786,47 @@ func (n *Node) handleMessage(env MaelstromEnvelope) {
 	}
 }
 
+// Reconcile exact key lists so hash equality is not used to select individual values.
+func (n *Node) reconcileHaveLocked(peer string, body *jsonx.Value) {
+	haveSet := mapx.NewStringMap[bool]()
+	if hv, okH := body.ObjGet("have"); okH && hv.Kind == jsonx.KindArray {
+		for _, el := range hv.Arr {
+			if el.Kind == jsonx.KindString {
+				haveSet.Put(el.Str, true)
+			}
+		}
+	}
+	var forPeer []*jsonx.Value
+	var missingFromMe []string
+	n.seen.ForEach(func(k string, ent seenEntry) {
+		if !haveSet.Has(k) {
+			forPeer = append(forPeer, ent.val)
+		}
+	})
+	haveSet.ForEach(func(k string, _ bool) {
+		if !n.seen.Has(k) {
+			missingFromMe = append(missingFromMe, k)
+		}
+	})
+	if len(forPeer) > 0 {
+		gb := jsonx.ObjectVal()
+		gb.ObjSet("type", jsonx.StringVal("gossip"))
+		gb.ObjSet("msgs", jsonx.ArrayVal(forPeer))
+		n.send(peer, gb)
+	}
+	if len(missingFromMe) > 0 {
+		req := jsonx.ObjectVal()
+		req.ObjSet("type", jsonx.StringVal("gossip_need"))
+		arr := make([]*jsonx.Value, len(missingFromMe))
+		for i, k := range missingFromMe {
+			arr[i] = jsonx.StringVal(k)
+		}
+		req.ObjSet("keys", jsonx.ArrayVal(arr))
+		n.send(peer, req)
+	}
+
+}
+
 func (n *Node) onGossipTickLocked() {
 	if len(n.nodeIDs) <= 1 {
 		return
@@ -829,6 +857,21 @@ func (n *Node) onGossipTickLocked() {
 	dg.ObjSet("type", jsonx.StringVal("gossip_digest"))
 	dg.ObjSet("count", jsonx.IntVal(int64(n.seen.Len())))
 	dg.ObjSet("hash", jsonx.UintVal(n.seenHash))
+	// Limit inventory bytes even when messages contain very large JSON values.
+	// Fall back to the existing hash/pull path for large sets.
+	if n.seen.Len() <= 256 {
+		inv := make([]*jsonx.Value, 0, n.seen.Len())
+		bytes := 0
+		n.seen.ForEach(func(k string, _ seenEntry) {
+			bytes += len(k) + 4
+			if bytes <= 8192 {
+				inv = append(inv, jsonx.StringVal(k))
+			}
+		})
+		if bytes <= 8192 {
+			dg.ObjSet("have", jsonx.ArrayVal(inv))
+		}
+	}
 	updates := n.membership.PickPiggyback(4)
 	if len(updates) > 0 {
 		dg.ObjSet("updates", encodeUpdates(updates))

@@ -58,10 +58,10 @@ func s70Sharded2PC() ChallengeSuite {
 					Name:               "stress_concurrent_transfers_conservation_invariant",
 					Category:           "stress",
 					Description:        "3 shards + coordinator N=50 vs 10N=500 concurrent cross-shard bank transfers preserving exact global sum invariant",
-					Timeout:            45 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
 							SmallCustomRun:  s70MakeStressRun(50),
@@ -324,7 +324,7 @@ func s70RunCoordinatorCrashWindows(ctx CustomRunContext) CustomRunResult {
 	kv1, _ := snap1["kv"].(map[string]any)
 	a1, _ := s7ToInt64(kv1["k0"])
 	b1, _ := s7ToInt64(kv1["k1"])
-	if !prepareSeen.Load() || a1 != 500 || b1 != 500 {
+	if outCrash1.StartErr != nil || outCrash1.TimedOut || outCrash1.ExitCode == 0 || !prepareSeen.Load() || a1 != 500 || b1 != 500 {
 		return CustomRunResult{Passed: false, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("pre_commit_log recovery prepareSeen=%v kv1=%v", prepareSeen.Load(), kv1)}
 	}
 
@@ -364,7 +364,7 @@ func s70RunCoordinatorCrashWindows(ctx CustomRunContext) CustomRunResult {
 	kv2, _ := snap2["kv"].(map[string]any)
 	a2, _ := s7ToInt64(kv2["k0"])
 	b2, _ := s7ToInt64(kv2["k1"])
-	if !prepareSeen.Load() || a2 != 200 || b2 != 800 {
+	if outCrash2.StartErr != nil || outCrash2.TimedOut || outCrash2.ExitCode == 0 || !prepareSeen.Load() || a2 != 200 || b2 != 800 {
 		return CustomRunResult{Passed: false, Duration: time.Since(start), PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("post_commit_log recovery prepareSeen=%v kv2=%v", prepareSeen.Load(), kv2)}
 	}
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: "pre_commit_log ABORT & post_commit_log COMMIT crash recovery verified"}
@@ -460,7 +460,7 @@ func s70IntBalance(value any) (int64, bool) {
 	return n, ok
 }
 
-func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
+func s70TransferStress(totalTx int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		baseDir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s70_stress_%d", totalTx))
 		_ = os.RemoveAll(baseDir)
@@ -475,14 +475,16 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 		cl := &http.Client{Transport: tr, Timeout: 6 * time.Second}
 		base := "http://" + tc.coordAddr
 
-		// 20 accounts initialized to 1000 each -> exact total invariant = 20000
-		const numAccts = 20
+		// 30 accounts initialized to 1000 each -> exact total invariant = 30000
+		const numAccts = 30
 		tInit, err := s70Begin(cl, base)
 		if err != nil {
 			return CustomRunResult{Passed: false, Message: err.Error()}
 		}
 		for i := 0; i < numAccts; i++ {
-			_, _, _ = s70HTTPJSON(cl, "POST", base+"/tx/put", map[string]any{"tx_id": tInit, "key": fmt.Sprintf("acct-%02d", i), "value": 1000})
+			if c, _, err := s70HTTPJSON(cl, "POST", base+"/tx/put", map[string]any{"tx_id": tInit, "key": fmt.Sprintf("acct-%02d", i), "value": 1000}); err != nil || c != 200 {
+				return CustomRunResult{Message: fmt.Sprintf("seed account %d status=%d err=%v", i, c, err)}
+			}
 		}
 		if c, _, err := s70HTTPJSON(cl, "POST", base+"/tx/commit", map[string]any{"tx_id": tInit}); err != nil || c != 200 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("seed commit=%d err=%v", c, err)}
@@ -494,14 +496,34 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 		var wg sync.WaitGroup
 		var errorOnce sync.Once
 		var readError string
-		workers := 4
-		perW := totalTx / workers
+		workers := 20
+		// Use a separate snapshot reader while transfers are in progress.
+		// Every successful snapshot must contain all accounts and conserve funds.
+		var checked atomic.Int64
+		done := make(chan struct{})
+		snapshotDone := make(chan struct{})
+		go func() {
+			defer close(snapshotDone)
+			for {
+				status, snap, err := s70HTTPJSON(cl, "GET", base+"/snapshot/all", nil)
+				if e := s70CheckSnapshot(status, snap, err, numAccts); e != nil {
+					errorOnce.Do(func() { readError = e.Error() })
+					return
+				}
+				checked.Add(1)
+				select {
+				case <-done:
+					return
+				case <-time.After(5 * time.Millisecond):
+				}
+			}
+		}()
 		for w := 0; w < workers; w++ {
 			wg.Add(1)
 			go func(wid int) {
 				defer wg.Done()
 				rng := s7NewSplitMix64(uint64(7000 + wid))
-				for i := 0; i < perW; i++ {
+				for i := wid; i < totalTx; i += workers {
 					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
 						return
 					}
@@ -531,10 +553,12 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 						}
 						c1, _, _ := s70HTTPJSON(cl, "POST", base+"/tx/put", map[string]any{"tx_id": tid, "key": kSrc, "value": vS - 10})
 						if c1 != 200 {
+							_, _, _ = s70HTTPJSON(cl, "POST", base+"/tx/abort", map[string]any{"tx_id": tid})
 							continue
 						}
 						c2, _, _ := s70HTTPJSON(cl, "POST", base+"/tx/put", map[string]any{"tx_id": tid, "key": kDst, "value": vD + 10})
 						if c2 != 200 {
+							_, _, _ = s70HTTPJSON(cl, "POST", base+"/tx/abort", map[string]any{"tx_id": tid})
 							continue
 						}
 						cCom, _, _ := s70HTTPJSON(cl, "POST", base+"/tx/commit", map[string]any{"tx_id": tid})
@@ -547,6 +571,8 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 			}(w)
 		}
 		wg.Wait()
+		close(done)
+		<-snapshotDone
 		workDur := time.Since(workStart)
 
 		snapStatus, snap, err := s70HTTPJSON(cl, "GET", base+"/snapshot/all", nil)
@@ -554,19 +580,51 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 		if readError != "" {
 			return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: readError}
 		}
-		kv, _ := snap["kv"].(map[string]any)
-		var sum int64
-		for i := 0; i < numAccts; i++ {
-			key := fmt.Sprintf("acct-%02d", i)
-			v, valid := s70IntBalance(kv[key])
-			if !valid {
-				return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("snapshot status=%d err=%v missing/invalid balance %s", snapStatus, err, key)}
+		if err := s70CheckSnapshot(snapStatus, snap, err, numAccts); err != nil || committed.Load() == 0 || checked.Load() == 0 {
+			return CustomRunResult{Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("snapshot=%v committed=%d intermediate snapshots=%d", err, committed.Load(), checked.Load())}
+		}
+		return CustomRunResult{Passed: true, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("3-shard 2PC %d/%d transfers committed; %d intermediate snapshots plus final preserve sum=%d", committed.Load(), totalTx, checked.Load(), numAccts*1000)}
+	}
+}
+
+func s70CheckSnapshot(status int, snap map[string]any, err error, numAccts int) error {
+	if err != nil || status != 200 {
+		return fmt.Errorf("snapshot status=%d err=%v", status, err)
+	}
+	kv, _ := snap["kv"].(map[string]any)
+	var sum int64
+	for i := 0; i < numAccts; i++ {
+		key := fmt.Sprintf("acct-%02d", i)
+		v, valid := s70IntBalance(kv[key])
+		if !valid {
+			return fmt.Errorf("missing/invalid snapshot balance %s", key)
+		}
+		sum += v
+	}
+	if sum != int64(numAccts)*1000 {
+		return fmt.Errorf("torn snapshot sum=%d want=%d", sum, numAccts*1000)
+	}
+	return nil
+}
+
+func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
+	return func(ctx CustomRunContext) CustomRunResult {
+		start := time.Now()
+		transfer := s70TransferStress(totalTx)(ctx)
+		if !transfer.Passed {
+			return transfer
+		}
+		for _, phase := range []func(CustomRunContext) CustomRunResult{s70RunWoundWaitAndSI, s70RunCoordinatorCrashWindows} {
+			r := phase(ctx)
+			transfer.PeakRSSBytes = s7MaxU64(transfer.PeakRSSBytes, r.PeakRSSBytes)
+			transfer.InvocationCount += r.InvocationCount
+			transfer.Message += "; " + r.Message
+			if !r.Passed {
+				transfer.Passed = false
+				break
 			}
-			sum += v
 		}
-		if err != nil || snapStatus != 200 || sum != numAccts*1000 || committed.Load() == 0 {
-			return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("conservation violated sum=%d (want %d) committed=%d err=%v", sum, numAccts*1000, committed.Load(), err)}
-		}
-		return CustomRunResult{Passed: true, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("3-shard 2PC %d transfers committed (sum=%d invariant preserved!)", committed.Load(), sum)}
+		transfer.Duration = time.Since(start)
+		return transfer
 	}
 }

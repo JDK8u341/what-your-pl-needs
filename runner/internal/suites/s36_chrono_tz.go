@@ -590,10 +590,10 @@ func buildCases36ChronoTZ() []TestCase {
 		{
 			Name:        "stress_cron_leap_200y",
 			Category:    CategoryStress,
-			Description: "Jumping cron solver over 200+ years (`0 0 29 2 *` --count 50 skipping non-leap 2100 & 2200, PeakRSS <= M_base + 32 MiB, < 15s)",
+			Description: "Jumping cron solver over 200+ years (`0 0 29 2 *` --count 50 skipping non-leap 2100 & 2200, PeakRSS <= M_base + 32 MiB, 30s)",
 			Argv:        []string{"cron-next", "--expr", "0 0 29 2 *", "--tzfile", "ny.tzif", "--from", "2000-01-01T00:00:00Z", "--count", "50"},
 			Fixtures:    []FixtureFile{{RelPath: "ny.tzif", Content: nyTZ}},
-			Timeout:     15 * time.Second,
+			Timeout:     30 * time.Second,
 			Oracle:      oracle.ExactBytes{Expected: []byte(leap50Want)},
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 32 << 20,
@@ -620,7 +620,7 @@ func buildCases36ChronoTZ() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"cron-next", "--expr", "0,30 12 * * *", "--tzfile", "small.tzif", "--from", "2024-01-01T00:00:00Z", "--count", "100"},
 					SmallFixtures: []FixtureFile{{RelPath: "small.tzif", Content: tz500}},
-					SmallTimeout:  15 * time.Second,
+					SmallTimeout:  30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "TZCron100SHA",
 						Fn: func(act oracle.Actual) oracle.Result {

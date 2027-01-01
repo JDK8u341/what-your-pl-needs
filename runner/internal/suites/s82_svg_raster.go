@@ -297,6 +297,9 @@ func s82MakeStress(numPaths int) func(CustomRunContext) CustomRunResult {
 		if err != nil || img.Bounds().Dx() != 512 || img.Bounds().Dy() != 512 {
 			return s9Fail("invalid 512x512 output PNG", 1, o.PeakRSSBytes, o.Duration, o)
 		}
+		if err := s9RenderQuality(82, numPaths, img); err != nil {
+			return s9Fail(err.Error(), 1, o.PeakRSSBytes, o.Duration, o)
+		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}
 }

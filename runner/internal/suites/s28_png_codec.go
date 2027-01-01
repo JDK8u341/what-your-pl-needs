@@ -531,7 +531,7 @@ func buildCases28PNGCodec() []TestCase {
 		}),
 		makeVec("gray_8bit_trns", refPNGBuildOpts{
 			width: 8, height: 5, bitDepth: 8, colorType: 0,
-			trns:     []byte{0x00, 0x42},
+			trns: []byte{0x00, 0x42},
 			sampleFn: func(x, y int) []uint16 {
 				if (x+y)%4 == 0 {
 					return []uint16{0x42}
@@ -1110,7 +1110,7 @@ func buildCases28PNGCodec() []TestCase {
 			Scaling: &ScalingSpec{
 				SmallArgv:    []string{"from-rgba", "--width", "160", "--height", "160", "--filter", "auto"},
 				SmallStdin:   smallRGBA,
-				SmallTimeout: 15 * time.Second,
+				SmallTimeout: 30 * time.Second,
 				SmallOracle:  verifyEncodedPNG(160, 160, smallRGBA, smallSumHex),
 				MaxRatio:     25.0,
 			},

@@ -116,7 +116,7 @@ FUNCTION unreachable_frame(ctx):
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
 | `smoke` | `wasm_arith_memory_and_wasi` | Run compiled Wasm modules testing `i32`/`i64` math, `memory.grow`, `call_indirect`, and WASI `fd_write` + `proc_exit` | `ExactBytes` / `CanonicalJSON` |
-| `conformance` | `wasm_spec_polymorphic_and_ieee754` | `wast-run` suite covering `assert_return`, `assert_trap` (OOB memory, `div_s(INT_MIN,-1)`, `trunc_f64_s(NaN)`, uninit/bad `call_indirect`), `assert_invalid` (polymorphic `unreachable`/`br`/`br_table` stack rules), `assert_malformed` (overlong LEB128, bad magic/version) | `CanonicalJSON` (`failed == 0`) |
+| `conformance` | `wasm_spec_polymorphic_and_ieee754` | Generated `wast2json`-compatible MVP manifest (no external WABT installation or claim of running the entire official upstream suite) covering `module`, `assert_return`, `assert_trap` (OOB memory, `div_s(INT_MIN,-1)`, `trunc_f64_s(NaN)`, uninit/bad `call_indirect`), `assert_invalid` (polymorphic `unreachable`/`br`/`br_table` stack rules), `assert_malformed` (overlong LEB128, bad magic/version), and `assert_exhaustion`; a separate deliberately false manifest must fail and count every command | `CanonicalJSON` (exact `passed`, `failed`, exit) |
 | `adversarial` | `wasm_exhaustion_and_fuel_limit` | Infinite recursion `.wasm` hits `"call stack exhausted"` (`exit 1`, zero host stack overflow!); infinite loop `.wasm` under `--fuel 10000` hits `"fuel exhausted"` cleanly in milliseconds | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure

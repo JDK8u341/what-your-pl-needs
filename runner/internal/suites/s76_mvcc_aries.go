@@ -48,20 +48,20 @@ func s76MVCCAries() ChallengeSuite {
 					CustomRun:   s76RunAdversarial,
 				},
 				{
-					Name:               "stress_15_round_sigkill_transfer_consistency",
+					Name:               "stress_concurrent_mvcc_transfers_and_recovery",
 					Category:           "stress",
 					Description:        "15-round SIGKILL during concurrent transfers preserving exact sum balance and secondary index consistency",
 					Timeout:            60 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					MaxWorkingRSSBytes: 64 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 64 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s76MakeStress(3, 40),
+							SmallCustomRun:  s76MakeStress(3, 100),
 							MinBaseDuration: 50 * time.Millisecond,
 						},
 					},
-					CustomRun: s76MakeStress(15, 180),
+					CustomRun: s76MakeStress(15, 1000),
 				},
 			}
 		},
@@ -335,147 +335,243 @@ func s76RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 }
 
+func s76Cmd(c *s76Client, args ...string) (s76RESP, error) {
+	r, e := c.Cmd(args...)
+	if e != nil {
+		return r, e
+	}
+	if r.kind == '-' {
+		return r, fmt.Errorf("%s: %s", args[0], r.str)
+	}
+	return r, nil
+}
+
+func s76VerifyBalances(c *s76Client, want []int, group int) error {
+	q := "SELECT id, bal FROM accts"
+	if group >= 0 {
+		q += fmt.Sprintf(" WHERE grp = 'g%d'", group)
+	}
+	r, e := s76Cmd(c, "SQL", q)
+	if e != nil {
+		return e
+	}
+	if r.kind != '*' || len(r.arr) < 1 {
+		return fmt.Errorf("missing result rows: %v", r)
+	}
+	var seen [24]bool
+	for _, row := range r.arr[1:] {
+		var v []int
+		if e := json.Unmarshal([]byte(row.str), &v); e != nil || len(v) != 2 {
+			return fmt.Errorf("invalid row %s", row.str)
+		}
+		i := v[0]
+		if i < 0 || i >= len(want) || seen[i] || (group >= 0 && i%4 != group) || v[1] != want[i] {
+			return fmt.Errorf("wrong/duplicate row %v, group %d", v, group)
+		}
+		seen[i] = true
+	}
+	for i := range want {
+		if (group < 0 || i%4 == group) != seen[i] {
+			return fmt.Errorf("index/table mismatch for account %d", i)
+		}
+	}
+	return nil
+}
+
 func s76MakeStress(rounds, totalTx int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
-		dir, clean, err := s8MakeDir(ctx, "s76-stress")
-		if err != nil {
-			return CustomRunResult{Message: err.Error()}
+		dir, clean, e := s8MakeDir(ctx, "s76-stress")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
 		defer clean()
-		dataDir := filepath.Join(dir, "db")
-
-		proc, addr, err := s76StartServer(ctx, dir, dataDir, "none")
-		if err != nil {
-			return CustomRunResult{Message: err.Error(), Duration: time.Since(start)}
+		data := filepath.Join(dir, "db")
+		p, addr, e := s76StartServer(ctx, dir, data, "none")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
-		cl, err := s76Dial(ctx, addr)
-		if err != nil {
-			_ = s7StopGracefully(proc, 2*time.Second)
-			return CustomRunResult{Message: err.Error(), Duration: time.Since(start), InvocationCount: 1}
+		defer func() {
+			if p != nil {
+				_ = p.Kill()
+				_ = p.Wait(2 * time.Second)
+			}
+		}()
+		inv := 1
+		var peak uint64
+		fail := func(e error) CustomRunResult {
+			return CustomRunResult{Message: e.Error(), InvocationCount: inv, PeakRSSBytes: peak, Duration: time.Since(start)}
 		}
-		_, _ = cl.Cmd("SQL", "CREATE TABLE accts (id INT PRIMARY KEY, grp TEXT, bal INT)")
-		_, _ = cl.Cmd("SQL", "CREATE INDEX idx_grp ON accts(grp)")
-		const nAccts = 20
-		const initBal = 1000
-		const wantSum = int64(nAccts * initBal)
-		for i := 0; i < nAccts; i++ {
-			grp := fmt.Sprintf("g%d", i%4)
-			_, _ = cl.Cmd("SQL", fmt.Sprintf("INSERT INTO accts VALUES (%d, '%s', %d)", i, grp, initBal))
+		cl, e := s76Dial(ctx, addr)
+		if e != nil {
+			return fail(e)
+		}
+		defer cl.Close()
+		for _, q := range []string{"CREATE TABLE accts (id INT PRIMARY KEY, grp TEXT, bal INT)", "CREATE INDEX idx_grp ON accts(grp)"} {
+			if _, e = s76Cmd(cl, "SQL", q); e != nil {
+				return fail(e)
+			}
+		}
+		want := make([]int, 24)
+		for i := range want {
+			want[i] = 1000
+			if _, e = s76Cmd(cl, "SQL", fmt.Sprintf("INSERT INTO accts VALUES (%d, 'g%d', 1000)", i, i%4)); e != nil {
+				return fail(e)
+			}
 		}
 		cl.Close()
-
-		var peak uint64
-		inv := 1
-		txPerRound := totalTx / rounds
-		if txPerRound < 5 {
-			txPerRound = 5
-		}
-
 		for r := 0; r < rounds; r++ {
-			if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-				_ = proc.Kill()
-				return CustomRunResult{Message: ctx.Ctx.Err().Error(), TimedOut: true, PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
+			begin, end := r*totalTx/rounds, (r+1)*totalTx/rounds
+			// Even unchanged total is insufficient: check all individual balances and
+			// every indexed row in the pre-commit snapshot and again after each crash.
+			reader, e := s76Dial(ctx, addr)
+			if e != nil {
+				return fail(e)
 			}
-
-			var wg sync.WaitGroup
-			for w := 0; w < 2; w++ {
-				wg.Add(1)
-				go func(workerID int) {
-					defer wg.Done()
-					c, cerr := s76Dial(ctx, addr)
-					if cerr != nil {
+			if _, e = s76Cmd(reader, "BEGIN"); e == nil {
+				e = s76VerifyBalances(reader, want, -1)
+			}
+			if e != nil {
+				reader.Close()
+				return fail(e)
+			}
+			stop := make(chan struct{})
+			readDone := make(chan error, 1)
+			snapshot := append([]int(nil), want...)
+			go func() {
+				for {
+					select {
+					case <-stop:
+						readDone <- nil
+						return
+					default:
+					}
+					if err := s76VerifyBalances(reader, snapshot, -1); err != nil {
+						readDone <- fmt.Errorf("active snapshot read: %w", err)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+			var writers sync.WaitGroup
+			errors := make(chan error, 12)
+			gate := make(chan struct{})
+			var ready sync.WaitGroup
+			ready.Add(12)
+			// Disjoint account pairs allow a precise oracle without requiring a particular
+			// winner of a legitimate first-committer-wins conflict (Gate 1 covers that).
+			for w := 0; w < 12; w++ {
+				writers.Add(1)
+				go func(w int) {
+					defer writers.Done()
+					c, err := s76Dial(ctx, addr)
+					ready.Done()
+					<-gate
+					if err != nil {
+						errors <- err
 						return
 					}
 					defer c.Close()
-					rng := s7NewSplitMix64(uint64(7600 + r*100 + workerID))
-					for k := 0; k < txPerRound/2; k++ {
-						from := int(rng.next() % nAccts)
-						to := int(rng.next() % nAccts)
-						if from == to {
-							to = (to + 1) % nAccts
-						}
-						if rb, _ := c.Cmd("BEGIN"); rb.kind == '-' {
+					for tx := begin; tx < end; tx++ {
+						if tx%12 != w {
 							continue
 						}
-						// Read both balances, transfer 10 if from >= 10
-						r1, err1 := c.Cmd("SQL", fmt.Sprintf("SELECT bal FROM accts WHERE id = %d", from))
-						if err1 != nil || len(r1.arr) < 2 {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
+						from, to := 2*w, 2*w+1
+						if (tx/12)%2 != 0 {
+							from, to = to, from
 						}
-						var rowVals []int64
-						_ = json.Unmarshal([]byte(r1.arr[1].str), &rowVals)
-						if len(rowVals) != 1 || rowVals[0] < 10 {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
+						if _, err = s76Cmd(c, "BEGIN"); err != nil {
+							errors <- err
+							return
 						}
-						u1, _ := c.Cmd("SQL", fmt.Sprintf("UPDATE accts SET bal = %d WHERE id = %d", rowVals[0]-10, from))
-						if u1.kind == '-' {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
+						for _, d := range []struct{ id, delta int }{{from, -1}, {to, 1}} {
+							row, err := s76Cmd(c, "SQL", fmt.Sprintf("SELECT bal FROM accts WHERE id = %d", d.id))
+							var val []int
+							if err != nil || len(row.arr) != 2 || json.Unmarshal([]byte(row.arr[1].str), &val) != nil || len(val) != 1 || val[0] != want[d.id] {
+								errors <- fmt.Errorf("tx %d before balance for %d (want %d): %v %v", tx, d.id, want[d.id], row, err)
+								return
+							}
+							if _, err = s76Cmd(c, "SQL", fmt.Sprintf("UPDATE accts SET bal = %d WHERE id = %d", val[0]+d.delta, d.id)); err != nil {
+								errors <- err
+								return
+							}
 						}
-						r2, err2 := c.Cmd("SQL", fmt.Sprintf("SELECT bal FROM accts WHERE id = %d", to))
-						if err2 != nil || len(r2.arr) < 2 {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
+						if _, err = s76Cmd(c, "COMMIT"); err != nil {
+							errors <- err
+							return
 						}
-						var rowVals2 []int64
-						_ = json.Unmarshal([]byte(r2.arr[1].str), &rowVals2)
-						if len(rowVals2) != 1 {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
-						}
-						u2, _ := c.Cmd("SQL", fmt.Sprintf("UPDATE accts SET bal = %d WHERE id = %d", rowVals2[0]+10, to))
-						if u2.kind == '-' {
-							_, _ = c.Cmd("ROLLBACK")
-							continue
-						}
-						_, _ = c.Cmd("COMMIT")
+						want[from]--
+						want[to]++
 					}
 				}(w)
 			}
-			// Let workers make progress then SIGKILL mid-flight!
-			time.Sleep(15 * time.Millisecond)
-			_ = proc.Kill()
-			ko := proc.Wait(4 * time.Second)
-			peak = s7MaxU64(peak, ko.PeakRSSBytes)
-			wg.Wait()
-
-			// Restart and verify global sum == wantSum AND secondary index count == 20
-			var serr error
-			proc, addr, serr = s76StartServer(ctx, dir, dataDir, "none")
-			inv++
-			if serr != nil {
-				return CustomRunResult{Message: fmt.Sprintf("round %d restart failed: %v", r, serr), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
+			ready.Wait()
+			close(gate)
+			writers.Wait()
+			close(stop)
+			readErr := <-readDone
+			close(errors)
+			if readErr == nil {
+				readErr = s76VerifyBalances(reader, snapshot, -1)
 			}
-			vc, verr := s76Dial(ctx, addr)
-			if verr != nil {
-				_ = s7StopGracefully(proc, 2*time.Second)
-				return CustomRunResult{Message: verr.Error(), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
+			reader.Close()
+			if readErr != nil {
+				return fail(readErr)
 			}
-			rSum, errS := vc.Cmd("SQL", "SELECT SUM(bal) FROM accts")
-			rCnt, errC := vc.Cmd("SQL", "SELECT COUNT(*) FROM accts WHERE grp = 'g0'")
-			vc.Close()
-			if errS != nil || errC != nil || len(rSum.arr) < 2 || len(rCnt.arr) < 2 {
-				_ = s7StopGracefully(proc, 2*time.Second)
-				return CustomRunResult{Message: fmt.Sprintf("round %d verify failed: %v %v", r, errS, errC), PeakRSSBytes: peak, Duration: time.Since(start), InvocationCount: inv}
-			}
-			var sArr, cArr []int64
-			_ = json.Unmarshal([]byte(rSum.arr[1].str), &sArr)
-			_ = json.Unmarshal([]byte(rCnt.arr[1].str), &cArr)
-			if len(sArr) != 1 || sArr[0] != wantSum || len(cArr) != 1 || cArr[0] != 5 {
-				_ = s7StopGracefully(proc, 2*time.Second)
-				return CustomRunResult{
-					Message:         fmt.Sprintf("round %d invariant broken: sum=%v want=%d g0=%v", r, sArr, wantSum, cArr),
-					PeakRSSBytes:    peak,
-					Duration:        time.Since(start),
-					InvocationCount: inv,
+			for err := range errors {
+				if err != nil {
+					return fail(err)
 				}
 			}
+			killer, err := s76Dial(ctx, addr)
+			if err != nil {
+				return fail(err)
+			}
+			vacuum, err := s76Cmd(killer, "VACUUM")
+			if err != nil || vacuum.kind != ':' || vacuum.intV < 0 {
+				killer.Close()
+				return fail(fmt.Errorf("VACUUM: %v %v", vacuum, err))
+			}
+			// All acknowledged commits are now in the oracle. This extra in-flight
+			// write is deliberately never committed; recovery must not publish it.
+			if _, err = s76Cmd(killer, "BEGIN"); err == nil {
+				_, err = s76Cmd(killer, "SQL", "UPDATE accts SET bal = -999 WHERE id = 0")
+			}
+			if err != nil {
+				killer.Close()
+				return fail(err)
+			}
+			if err = p.Kill(); err != nil {
+				killer.Close()
+				return fail(err)
+			}
+			st := p.Wait(4 * time.Second)
+			p = nil
+			killer.Close()
+			peak = s7MaxU64(peak, st.PeakRSSBytes)
+			p, addr, err = s76StartServer(ctx, dir, data, "none")
+			inv++
+			if err != nil {
+				return fail(err)
+			}
+			verify, err := s76Dial(ctx, addr)
+			if err != nil {
+				return fail(err)
+			}
+			for group := -1; group < 4; group++ {
+				if err = s76VerifyBalances(verify, want, group); err != nil {
+					verify.Close()
+					return fail(fmt.Errorf("post-recovery round %d: %w", r, err))
+				}
+			}
+			verify.Close()
 		}
-		outEnd := s7StopGracefully(proc, 3*time.Second)
-		peak = s7MaxU64(peak, outEnd.PeakRSSBytes)
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: inv}
+		out := s7StopGracefully(p, 3*time.Second)
+		p = nil
+		peak = s7MaxU64(peak, out.PeakRSSBytes)
+		if out.ExitCode != 0 {
+			return fail(fmt.Errorf("unclean exit: %d", out.ExitCode))
+		}
+		return CustomRunResult{Passed: true, ExitCode: 0, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: inv, Message: "ok"}
 	}
 }

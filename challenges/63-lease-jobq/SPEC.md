@@ -131,7 +131,7 @@ FUNCTION handle_ack(state, job_id, token) -> HTTPResult:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_1000_jobs_crash_recovery` | `N = 100` vs `10N = 1,000` mixed priority/delayed/idempotent jobs across 4 concurrent workers + poison-pill DLQ + mid-flight `SIGKILL` + restart | 100% acked/DLQ completeness, 0 duplicate leases, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `45s` | `DP-09`, `DP-10`, `DP-11` |
+| `stress_priority_lease_and_recovery` | `N = 100` vs `10N = 1,000` mixed priority/delayed/idempotent jobs across 4 concurrent workers + poison-pill DLQ + mid-flight `SIGKILL` + restart | 100% acked/DLQ completeness, 0 duplicate leases, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `45s` | `DP-09`, `DP-10`, `DP-11` |
 
 ---
 

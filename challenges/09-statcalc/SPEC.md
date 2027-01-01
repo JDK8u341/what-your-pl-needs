@@ -167,7 +167,7 @@ FUNCTION mul_div_half_even(total: i64, bps: i64, denom: i64) -> Result<i64, Erro
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stats_200k` | 200,000 high-offset floats (`N=20k` vs `10N=200k`) | Exact Welford + quantiles, `ScalingRatio <= 18.0`, `PeakRSS <= M_base + 48 MB`, timeout `30s` | `DP-14` & `DP-01` |
+| `stress_stats_200k` | 200,000 high-offset floats (`N=20k` vs `10N=200k`) | Exact Welford + quantiles, `ScalingRatio <= 18.0`, `PeakRSS <= M_base + 48 MiB`, timeout `30s` | `DP-14` & `DP-01` |
 
 ---
 

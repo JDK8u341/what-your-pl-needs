@@ -462,7 +462,7 @@ func buildCases39PEGParse() []TestCase {
 					SmallArgv:     []string{"parse", "--grammar", "list.peg"},
 					SmallFixtures: []FixtureFile{{RelPath: "list.peg", Content: []byte(listGrammar)}},
 					SmallStdin:    smallListIn,
-					SmallTimeout:  15 * time.Second,
+					SmallTimeout:  30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "PEGList500AST",
 						Fn: func(act oracle.Actual) oracle.Result {

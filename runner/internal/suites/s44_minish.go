@@ -138,7 +138,7 @@ func buildCases44Minish() []TestCase {
 				got := string(res.Stdout)
 				wantPrefix := "hello\\ world $GREET hello\\ world\nstatus:1\nok\n"
 				// Note: double quotes preserve backslash before space in POSIX sh (`"\ "` stays `"\ "`)
-				if res.ExitCode != 0 || !strings.HasPrefix(got, wantPrefix) || !strings.Contains(filepath.ToSlash(got), wantSub) {
+				if res.ExitCode != 0 || !strings.HasPrefix(got, wantPrefix) || filepath.ToSlash(strings.TrimPrefix(got, wantPrefix)) != wantSub+"\n" {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("quoting mismatch: code=%d got=%q wantPrefix=%q wantSub=%q stderr=%s", res.ExitCode, got, wantPrefix, wantSub, res.Stderr), ExitCode: res.ExitCode}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
@@ -251,10 +251,14 @@ pwd
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("missing redir expected exit 1, got %d", rRedir.ExitCode)}
 				}
 				r127 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "-c", `definitely_no_such_cmd_xyz; echo code:$?`), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-				if string(r127.Stdout) != "code:127\n" {
+				if r127.ExitCode != 0 || len(bytes.TrimSpace(r127.Stderr)) == 0 || string(r127.Stdout) != "code:127\n" {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("missing cmd expected code:127, got %q", r127.Stdout)}
 				}
-				return CustomRunResult{Passed: true, Duration: rSyn.Duration + rRedir.Duration + r127.Duration}
+				missing := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "-c", "definitely_no_such_cmd_xyz"), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+				if missing.ExitCode != 127 || len(bytes.TrimSpace(missing.Stderr)) == 0 {
+					return CustomRunResult{Message: "standalone missing command must exit 127 with diagnostic"}
+				}
+				return CustomRunResult{Passed: true, Duration: rSyn.Duration + rRedir.Duration + r127.Duration + missing.Duration}
 			},
 		},
 		{

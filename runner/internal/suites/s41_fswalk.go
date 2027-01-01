@@ -3,7 +3,6 @@ package suites
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -152,9 +151,21 @@ func buildCases41Fswalk() []TestCase {
 				e2 := os.Symlink(filepath.Join("..", "c"), filepath.Join(root, "a", "to_c"))
 				e3 := os.Symlink(filepath.Join("..", "a"), filepath.Join(root, "c", "to_a"))
 
+				// Only require a permission-denied result on hosts where this directory
+				// is actually unreadable (root and Windows ACLs need not honor 000).
+				blocked := filepath.Join(root, "restricted")
+				unreadable := false
+				if err := os.Mkdir(blocked, 0755); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				if err := os.Chmod(blocked, 0); err == nil {
+					defer os.Chmod(blocked, 0755)
+					_, err = os.ReadDir(blocked)
+					unreadable = os.IsPermission(err)
+				}
 				argv := append(append([]string(nil), ctx.BaseCmd...), "-L", ".")
 				res := ctx.RunProcess(argv, root, ctx.Env, nil, ctx.Timeout)
-				if e1 == nil && e2 == nil && e3 == nil {
+				if unreadable || e1 == nil && e2 == nil && e3 == nil {
 					if res.TimedOut || res.ExitCode != 1 || len(bytes.TrimSpace(res.Stderr)) == 0 {
 						return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1 + warning stderr, got code=%d timedOut=%v stderr=%q", res.ExitCode, res.TimedOut, res.Stderr), ExitCode: res.ExitCode}
 					}
@@ -204,6 +215,7 @@ func buildCases41Fswalk() []TestCase {
 				root := filepath.Join(ctx.WorkDir, "deep200")
 				cur := root
 				var wantLines strings.Builder
+				var fanout []string
 				var prefix string
 				for i := 0; i < 200; i++ {
 					seg := fmt.Sprintf("d%03d", i)
@@ -215,11 +227,23 @@ func buildCases41Fswalk() []TestCase {
 					}
 					wantLines.WriteString(prefix)
 					wantLines.WriteByte('\n')
+					if i%10 == 0 {
+						if err := os.MkdirAll(cur, 0755); err != nil {
+							return CustomRunResult{Message: err.Error()}
+						}
+						if err := os.WriteFile(filepath.Join(cur, "z.txt"), []byte("fanout"), 0644); err != nil {
+							return CustomRunResult{Message: err.Error()}
+						}
+						fanout = append(fanout, prefix+"/z.txt\n")
+					}
 				}
 				_ = os.MkdirAll(cur, 0o755)
 				_ = os.WriteFile(filepath.Join(cur, "leaf.txt"), []byte("leaf"), 0o644)
 				wantLines.WriteString(prefix)
 				wantLines.WriteString("/leaf.txt\n")
+				for i := len(fanout) - 1; i >= 0; i-- {
+					wantLines.WriteString(fanout[i])
+				}
 
 				var res SubprocessOutcome
 				if runtime.GOOS != "windows" {
@@ -248,7 +272,7 @@ func buildCases41Fswalk() []TestCase {
 			Name:     "stress_scaling_10k_entries",
 			Category: CategoryStress,
 			Sandbox:  true,
-			Timeout:  60 * time.Second,
+			Timeout:  30 * time.Second,
 			Stress: &StressSpec{
 				MaxWorkingRSSBytes: 32 << 20,
 				Scaling: &ScalingSpec{
@@ -272,25 +296,33 @@ func makeWalkScalingRun(numFiles int) func(CustomRunContext) CustomRunResult {
 		for d := 0; d < dirs; d++ {
 			_ = os.MkdirAll(filepath.Join(root, fmt.Sprintf("dir_%02d", d)), 0o755)
 		}
+		var expected strings.Builder
 		perDir := numFiles / dirs
 		for d := 0; d < dirs; d++ {
 			dp := filepath.Join(root, fmt.Sprintf("dir_%02d", d))
-			for f := 0; f < perDir; f++ {
+			if err := os.WriteFile(filepath.Join(dp, ".gitignore"), []byte("*.local\n!keep.local\n"), 0644); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			for _, x := range []string{"hidden.skip", "hidden.local", "keep.local"} {
+				if err := os.WriteFile(filepath.Join(dp, x), []byte(x), 0644); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+			}
+			for f := 0; f < perDir-1; f++ {
+				fmt.Fprintf(&expected, "dir_%02d/f_%04d.txt\n", d, f)
 				_ = os.WriteFile(filepath.Join(dp, fmt.Sprintf("f_%04d.txt", f)), []byte("x"), 0o644)
 			}
+			fmt.Fprintf(&expected, "dir_%02d/keep.local\n", d)
 		}
 
-		argv := append(append([]string(nil), ctx.BaseCmd...), "--type", "f", root)
-		res := ctx.RunProcess(argv, ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+		argv := append(append([]string(nil), ctx.BaseCmd...), "--type", "f", ".")
+		res := ctx.RunProcess(argv, root, ctx.Env, nil, ctx.Timeout)
 		if res.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("walk scale %d exit=%d stderr=%s", numFiles, res.ExitCode, res.Stderr), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 		}
-		lines := strings.Split(strings.TrimSuffix(string(res.Stdout), "\n"), "\n")
-		if len(lines) != numFiles {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("walk scale %d got %d lines", numFiles, len(lines)), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
+		if sha256.Sum256(res.Stdout) != sha256.Sum256([]byte(expected.String())) {
+			return CustomRunResult{Message: "wrong ordered path list under nested ignore rules"}
 		}
-		sum := sha256.Sum256(res.Stdout)
-		_ = hex.EncodeToString(sum[:])
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 	}
 }

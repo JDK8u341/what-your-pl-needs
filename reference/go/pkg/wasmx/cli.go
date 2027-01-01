@@ -367,7 +367,10 @@ func cliWastRun(args []string, stdout, stderr io.Writer) int {
 			actV, ok := cmd.ObjGet("action")
 			if ok {
 				_, aerr := execWastAction(actV, current, named)
-				if aerr != nil {
+				var trap *TrapError
+				isRuntimeTrap := errors.As(aerr, &trap) && !trap.IsExit
+				exhausted := isRuntimeTrap && trap.Message == "call stack exhausted"
+				if isRuntimeTrap && (typ == "assert_exhaustion") == exhausted {
 					passed++
 				} else {
 					failed++

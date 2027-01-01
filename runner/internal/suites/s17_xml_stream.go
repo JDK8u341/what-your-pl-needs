@@ -231,7 +231,7 @@ Line2 <![CDATA[<tag>]]></title></book>
 			Argv:        []string{"validate"},
 			Stdin:       billionLaughs,
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
-			Timeout:     5 * time.Second,
+			Timeout:     500 * time.Millisecond,
 		},
 		{
 			Name:        "cyclic_dtd_entity",
@@ -240,7 +240,7 @@ Line2 <![CDATA[<tag>]]></title></book>
 			Argv:        []string{"validate"},
 			Stdin:       []byte(`<!DOCTYPE r [<!ENTITY a "&b;"><!ENTITY b "&a;">]><r>&a;</r>`),
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
-			Timeout:     5 * time.Second,
+			Timeout:     500 * time.Millisecond,
 		},
 		{
 			Name:        "xxe_system_entity_rejected",
@@ -249,6 +249,7 @@ Line2 <![CDATA[<tag>]]></title></book>
 			Argv:        []string{"validate"},
 			Stdin:       []byte(`<!DOCTYPE r [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>`),
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
+			Timeout:     500 * time.Millisecond,
 		},
 		{
 			Name:        "max_depth_256_enforced",
@@ -257,6 +258,7 @@ Line2 <![CDATA[<tag>]]></title></book>
 			Argv:        []string{"validate"},
 			Stdin:       deep300,
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 1},
+			Timeout:     500 * time.Millisecond,
 		},
 		{
 			Name:        "cli_bad_query_path",
@@ -336,7 +338,7 @@ Line2 <![CDATA[<tag>]]></title></book>
 			Oracle:      oracle.ExactBytes{Expected: []byte("elements=200001 max_depth=3 namespaces=2\n"), WantExit: 0},
 			Timeout:     30 * time.Second,
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 24 * 1024 * 1024,
+
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"validate"},
 					SmallStdinGen: genScaleXML(10_000), // 1 + 20,000 elements

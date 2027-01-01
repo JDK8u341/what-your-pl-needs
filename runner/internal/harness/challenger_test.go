@@ -543,3 +543,29 @@ func TestChallengerFaultProxyAndVT100Probes(t *testing.T) {
 		}
 	})
 }
+
+// Deterministically simulate output/notification arriving while the caller's
+// predicate is checking the old grid. WaitGrid must observe the already
+// signaled generation rather than charging its full timeout to the SUT.
+func TestPTYWaitGridDoesNotMissRenderBetweenPredicateAndSubscription(t *testing.T) {
+	s := &PTYSession{ctx: context.Background(), changedCh: make(chan struct{}), vt: NewVT100(20, 4, nil)}
+	attempts := 0
+	start := time.Now()
+	err := s.WaitGrid(func(lines []string, row, col int) bool {
+		attempts++
+		if attempts == 1 {
+			s.vt.Write([]byte("READY"))
+			s.mu.Lock()
+			s.broadcastLocked()
+			s.mu.Unlock()
+			return false
+		}
+		return strings.Contains(lines[0], "READY")
+	}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("lost render wake: %v", elapsed)
+	}
+}

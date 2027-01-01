@@ -153,13 +153,14 @@ func s98MakeStress(totalReqs int) func(CustomRunContext) CustomRunResult {
 		var failed int64
 		var wg sync.WaitGroup
 		workers := 8
-		perW := totalReqs / workers
+
 		for w := 0; w < workers; w++ {
+			startIndex := w
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
 				c := &http.Client{Timeout: 5 * time.Second}
-				for i := 0; i < perW; i++ {
+				for i := startIndex; i < totalReqs; i += workers {
 					st, _, rerr := s98DoAuthRequest(c, "GET", base+"/admin/ping", "Bearer "+jwt, "")
 					if rerr != nil || st != 200 {
 						atomic.AddInt64(&failed, 1)
@@ -168,9 +169,16 @@ func s98MakeStress(totalReqs int) func(CustomRunContext) CustomRunResult {
 			}()
 		}
 		wg.Wait()
+		status, audit, ae := s98DoAuthRequest(cl, "GET", base+"/audit/log", "Bearer "+jwt, "")
+		if ae == nil && status == 200 {
+			ae = s98CheckAudit(audit, totalReqs)
+		} else if ae == nil {
+			ae = fmt.Errorf("audit HTTP %d", status)
+		}
+
 		out := s7StopGracefully(proc, 5*time.Second)
-		if failed > 0 || out.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("failed=%d exit=%d", failed, out.ExitCode), 2, s7MaxU64(totpOut.PeakRSSBytes, out.PeakRSSBytes), out.Duration, out)
+		if failed > 0 || ae != nil || out.ExitCode != 0 {
+			return s8Fail(fmt.Sprintf("failed=%d exit=%d audit=%v", failed, out.ExitCode, ae), 2, s7MaxU64(totpOut.PeakRSSBytes, out.PeakRSSBytes), out.Duration, out)
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: s7MaxU64(totpOut.PeakRSSBytes, out.PeakRSSBytes), InvocationCount: 2, Message: "ok"}
 	}
@@ -413,4 +421,39 @@ func s98Cases() []TestCase {
 			},
 		},
 	}
+}
+
+func s98CheckAudit(data []byte, total int) error {
+	var obj struct {
+		Records []struct {
+			Seq                  *int
+			Ts                   *int64 `json:"ts_unix"`
+			Event, Subject, Path string
+			Status               *int
+			Prev                 string `json:"prev_sha256"`
+			Hash                 string `json:"entry_sha256"`
+		}
+	}
+	if err := json.Unmarshal(data, &obj); err != nil {
+		return err
+	}
+	prev := strings.Repeat("0", 64)
+	n := 0
+	for i, r := range obj.Records {
+		if r.Seq == nil || *r.Seq != i || r.Ts == nil || r.Status == nil || r.Prev != prev {
+			return fmt.Errorf("audit header mismatch at seq %d", i)
+		}
+		h := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d|%s|%s|%s|%d", prev, i, *r.Ts, r.Event, r.Subject, r.Path, *r.Status)))
+		if r.Hash != hex.EncodeToString(h[:]) {
+			return fmt.Errorf("audit entry hash mismatch at seq %d", i)
+		}
+		prev = r.Hash
+		if r.Path == "/admin/ping" && *r.Status == 200 {
+			n++
+		}
+	}
+	if n != total {
+		return fmt.Errorf("audit contains %d expected successful requests, want %d", n, total)
+	}
+	return nil
 }

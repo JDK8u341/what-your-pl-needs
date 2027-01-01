@@ -7,14 +7,54 @@ import (
 	"time"
 )
 
-func s92MakeChainProgram(n int) string {
+// Generate literal source and predict the principal types independently of the
+// implementation being tested. The exact published line counts include the
+// nested module/ADT declarations and both type-distinguishing final uses.
+func s92Program(lines int) (string, map[string]string) {
 	var sb strings.Builder
-	sb.WriteString("let v0 = 1\n")
-	for i := 1; i <= n; i++ {
-		sb.WriteString(fmt.Sprintf("let v%d = v%d + 1\n", i, i-1))
+	sb.WriteString("type color = Red | Blue\nmodule Lib = struct\nmodule Inner = struct\nlet id x = x\nend\nlet apply x = Inner.id x\nend\n")
+	expected := map[string]string{"paint": "color", "number": "int", "pair": "int * bool"}
+	sb.WriteString("let paint = Red\nlet number = 1\n")
+	prev := "Lib.apply"
+	for i := 0; i < lines-10; i++ {
+		name := fmt.Sprintf("id%d", i)
+		fmt.Fprintf(&sb, "let %s x = %s x\n", name, prev)
+		expected[name] = "'a -> 'a"
+		prev = name
 	}
-	sb.WriteString(fmt.Sprintf("let final_res = v%d\n", n))
-	return sb.String()
+	fmt.Fprintf(&sb, "let pair = (%s number, %s true)\n", prev, prev)
+	return sb.String(), expected
+}
+
+// Bindings form a map keyed by name; equivalent JSON whitespace, member order
+// or enumeration order does not change an inferred set of principal types.
+func s92MatchTypes(obj map[string]any, want map[string]string) error {
+	if obj["ok"] != true {
+		return fmt.Errorf("expected ok:true")
+	}
+	ds, ok := obj["diagnostics"].([]any)
+	if !ok || len(ds) != 0 {
+		return fmt.Errorf("expected no diagnostics: %v", obj["diagnostics"])
+	}
+	bindings, ok := obj["bindings"].([]any)
+	if !ok || len(bindings) != len(want) {
+		return fmt.Errorf("binding count = %d, want %d", len(bindings), len(want))
+	}
+	seen := make(map[string]bool, len(want))
+	for _, v := range bindings {
+		b, ok := v.(map[string]any)
+		if !ok {
+			return fmt.Errorf("invalid binding: %v", v)
+		}
+		name, nok := b["name"].(string)
+		ty, tok := b["type"].(string)
+		expected, yes := want[name]
+		if !nok || !tok || !yes || seen[name] || ty != expected {
+			return fmt.Errorf("unexpected or duplicate binding %q : %q (want %q)", name, ty, expected)
+		}
+		seen[name] = true
+	}
+	return nil
 }
 
 func s92MakeStress(n int) func(CustomRunContext) CustomRunResult {
@@ -25,7 +65,8 @@ func s92MakeStress(n int) func(CustomRunContext) CustomRunResult {
 		}
 		defer clean()
 		srcPath := filepath.Join(dir, "chain.ml")
-		if err := s8WriteFile(srcPath, []byte(s92MakeChainProgram(n))); err != nil {
+		src, want := s92Program(n)
+		if err := s8WriteFile(srcPath, []byte(src)); err != nil {
 			return CustomRunResult{Message: err.Error()}
 		}
 		out := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "check", "--format", "json", srcPath)
@@ -33,8 +74,11 @@ func s92MakeStress(n int) func(CustomRunContext) CustomRunResult {
 			return s8Fail(fmt.Sprintf("miniml-tc stress exit=%d", out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
 		}
 		obj, perr := s8ParseJSONObject(out.Stdout)
-		if perr != nil || obj["ok"] != true {
-			return s8Fail(fmt.Sprintf("expected ok:true, got %s (%v)", string(out.Stdout), perr), 1, out.PeakRSSBytes, out.Duration, out)
+		if perr == nil {
+			perr = s92MatchTypes(obj, want)
+		}
+		if perr != nil {
+			return s8Fail(fmt.Sprintf("principal types: %v", perr), 1, out.PeakRSSBytes, out.Duration, out)
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 	}
@@ -64,97 +108,48 @@ let pair = (id 42, id true)
 					return s8Fail(fmt.Sprintf("check failed exit=%d", out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
 				}
 				obj, err := s8ParseJSONObject(out.Stdout)
-				if err != nil || obj["ok"] != true {
-					return s8Fail(fmt.Sprintf("expected ok:true JSON, got %s", string(out.Stdout)), 1, out.PeakRSSBytes, out.Duration, out)
+				if err == nil {
+					err = s92MatchTypes(obj, map[string]string{"id": "'a -> 'a", "pair": "int * bool"})
 				}
-				if !strings.Contains(string(out.Stdout), "int * bool") {
-					return s8Fail(fmt.Sprintf("expected inferred tuple type int * bool, got %s", string(out.Stdout)), 1, out.PeakRSSBytes, out.Duration, out)
+				if err != nil {
+					return s8Fail(err.Error(), 1, out.PeakRSSBytes, out.Duration, out)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 			},
 		},
+		{Name: "tc_occurs_value_restriction_and_maranget", Category: CategoryConformance, Description: "Check principal types, 128 nested comments, exact diagnostic codes/locations, recovery, alias cycle and bad CLI flag", Timeout: 15 * time.Second, CustomRun: s92Gate1},
+		{Name: "tc_nested_comments_unbound_and_cycles", Category: CategoryAdversarial, Description: "Reject unclosed nested comment and missing file with diagnostics", Timeout: 10 * time.Second, CustomRun: func(ctx CustomRunContext) CustomRunResult {
+			dir, clean, err := s8MakeDir(ctx, "s92-adv")
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			defer clean()
+			p := filepath.Join(dir, "comment.ml")
+			if err = s8WriteFile(p, []byte("(* (* *)")); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			o := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", p)
+			if o.ExitCode != 1 || (len(o.Stdout) == 0 && len(o.Stderr) == 0) {
+				return s8Fail("unclosed nested comment must report syntax error", 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			m := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", filepath.Join(dir, "missing.ml"))
+			peak := s7MaxU64(o.PeakRSSBytes, m.PeakRSSBytes)
+			dur := o.Duration + m.Duration
+			if m.ExitCode != 1 || len(m.Stderr) == 0 {
+				return s8Fail("missing file must report error", 2, peak, dur, m)
+			}
+			return CustomRunResult{Passed: true, ExitCode: 0, PeakRSSBytes: peak, Duration: dur, InvocationCount: 2, Message: "ok"}
+		}},
 		{
-			Name:        "miniml_maranget_exhaustiveness_and_spans",
-			Category:    CategoryConformance,
-			Description: "Detect non-exhaustive ADT pattern match with concrete counterexample and exact source span",
-			Timeout:     15 * time.Second,
-			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				dir, clean, err := s8MakeDir(ctx, "s92-conf")
-				if err != nil {
-					return CustomRunResult{Message: err.Error()}
-				}
-				defer clean()
-				badSrc := `type color = Red | Green | Blue
-let score c =
-  match c with
-  | Red -> 1
-  | Green -> 2
-`
-				badPath := filepath.Join(dir, "bad_match.ml")
-				_ = s8WriteFile(badPath, []byte(badSrc))
-				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", "--format", "json", badPath)
-				if o1.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("non-exhaustive match expected exit 1, got %d", o1.ExitCode), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				if !strings.Contains(string(o1.Stdout), "Blue") {
-					return s8Fail(fmt.Sprintf("expected counterexample Blue in diagnostics, got %s", string(o1.Stdout)), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				goodSrc := `type color = Red | Green | Blue
-let score c =
-  match c with
-  | Red -> 1
-  | Green -> 2
-  | Blue -> 3
-`
-				goodPath := filepath.Join(dir, "good_match.ml")
-				_ = s8WriteFile(goodPath, []byte(goodSrc))
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", "--format", "json", goodPath)
-				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
-				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 0 {
-					return s8Fail(fmt.Sprintf("exhaustive match expected exit 0, got %d", o2.ExitCode), 2, peak, dur, o2)
-				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
-			},
-		},
-		{
-			Name:        "miniml_occurs_check_and_value_restriction",
-			Category:    CategoryAdversarial,
-			Description: "Reject infinite recursive type (occurs check), type-alias cycle, and value-restriction unsoundness",
-			Timeout:     15 * time.Second,
-			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				dir, clean, err := s8MakeDir(ctx, "s92-adv")
-				if err != nil {
-					return CustomRunResult{Message: err.Error()}
-				}
-				defer clean()
-				occursPath := filepath.Join(dir, "occurs.ml")
-				_ = s8WriteFile(occursPath, []byte("let rec bad x = x x\n"))
-				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", occursPath)
-				if o1.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("occurs check expected exit 1, got %d", o1.ExitCode), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				valRestPath := filepath.Join(dir, "valrest.ml")
-				_ = s8WriteFile(valRestPath, []byte("let r = (fun x -> x) (fun y -> y)\nlet use = (r 1, r true)\n"))
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", valRestPath)
-				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
-				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("value restriction expected exit 1, got %d", o2.ExitCode), 2, peak, dur, o2)
-				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
-			},
-		},
-		{
-			Name:        "stress_miniml_20k_chain",
+			Name:        "stress_5k_line_nested_modules",
 			Category:    CategoryStress,
-			Description: "Typecheck 20,000 sequential let bindings vs 2,000 with linear scaling",
+			Description: "Typecheck 500 vs 5,000 lines containing nested modules, an ADT and polymorphic chains; compare every principal type",
 			Timeout:     45 * time.Second,
-			CustomRun:   s92MakeStress(20000),
+			CustomRun:   s92MakeStress(5000),
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 64 * mib64,
+				MaxWorkingRSSBytes: 48 * mib64,
 				Scaling: &ScalingSpec{
-					SmallCustomRun: s92MakeStress(2000),
+					SmallCustomRun: s92MakeStress(500),
 					MaxRatio:       25.0,
 				},
 			},

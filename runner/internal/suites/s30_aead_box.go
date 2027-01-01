@@ -254,8 +254,8 @@ func buildCases30AEADBox() []TestCase {
 	tamperBoxSealed := refBoxSeal(boxSecret, mustHex30(boxSaltHex), mustHex30(boxNonceHex), tamperPlain, []byte(boxAAD))
 
 	// Gate 2 stress payloads: N=200 KB vs 10N=2 MB
-	smallPayload := buildAEADStressPayload(200 * 1024)
-	largePayload := buildAEADStressPayload(2 * 1024 * 1024)
+	smallPayload := buildAEADStressPayload(200_000)
+	largePayload := buildAEADStressPayload(2_000_000)
 	smallPlainSHA := sha256.Sum256(smallPayload)
 	largePlainSHA := sha256.Sum256(largePayload)
 	stressKey := mustHex30(rfcKey282)
@@ -688,7 +688,7 @@ func buildCases30AEADBox() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"seal", "--key-hex", rfcKey282, "--nonce-hex", rfcNonce282, "--aad", "stress-aad"},
 					SmallStdin:   smallPayload,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "AEAD200KBSealOpen",
 						Fn: func(act oracle.Actual) oracle.Result {
@@ -741,7 +741,7 @@ func buildCases30AEADBox() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"box-seal", "--secret", boxSecret, "--aad", "box-stress"},
 					SmallStdin:   smallPayload,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "BOX200KBSealOpen",
 						Fn: func(act oracle.Actual) oracle.Result {

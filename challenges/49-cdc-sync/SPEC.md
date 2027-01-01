@@ -32,19 +32,15 @@ Build `cdc-sync`, a modern binary delta synchronization engine (`rsync`/`restic`
 ```text
 cdc-sync <subcommand> [FLAGS]
 ```
-Default FastCDC parameters: `--min-size 2048 --avg-size 8192 --max-size 32768` (invariant: `64 <= min <= avg <= max`, `avg` power of 2 or general mask derivation; let's require `avg` power of 2 in `[256..1048576]` or derive `bits = log2(avg)` cleanly; invalid parameter relationship → exit `2`).
+Default parameters are `--min-size 2048 --avg-size 8192 --max-size 32768`. Require `64 <= min <= avg <= max` and an average that is a power of two in `[256, 1048576]`; invalid parameters exit `2`.
 
-### Deterministic 256-Entry 64-bit Gear Table
-- Generated deterministically via SplitMix64 with fixed seed `0x5759504E43444331` (`"WYPNCUC1"` / `"WYPNCDC1"`):
-  - `state = 0x5759504E43444331`; for `i = 0..255`: `state += 0x9E3779B97F4A7C15` (mod $2^{64}$); `z = state`; `z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9`; `z = (z ^ (z >> 27)) * 0x94D049BB133111EB`; `GEAR[i] = z ^ (z >> 31)`.
-- **Normalized Masks (Xia et al. USENIX ATC 2016, NC=2)**:
-  - Let `b = floor(log2(avg_size))`.
-  - `MaskS` (stricter mask for `pos < avg_size`, `b + 1` or `b + 2` bits set): `bitmask(b + 2)` (e.g., for `avg=8192`, `b=13`, 15 ones: `(1 << 15) - 1`, or spread mask `0x0003_5907_0353_0000`? Using a bit-spread mask or simple `(1 << k) - 1`? Note: FastCDC checks `(fp & Mask) == 0` where `fp = (fp << 1) + GEAR[byte]`. Because `(fp << 1)` shifts new entropy into low bits and discards high bits, a low-bit mask `(1 << k) - 1` or scattered mask across low 48 bits works identically if `GEAR[b]` is full 64-bit uniform random! Using `MaskS = (1 << min(b + 1, 63)) - 1` (or `b + 2`) and `MaskL = (1 << max(b - 1, 1)) - 1` guarantees exact uniform cut-point probability $2^{-(b+1)}$ before `avg` and $2^{-(b-1)}$ after `avg`!).
+### Content-defined boundaries
+The reference profile initializes a 256-entry Gear table using SplitMix64 with initial state `0x5759504E43444331`. Per entry it advances by `0x9E3779B97F4A7C15`, then mixes with the standard SplitMix64 multipliers `0xBF58476D1CE4E5B9` and `0x94D049BB133111EB`. For `b = log2(avg_size)` the reference uses `MaskS = (1 << (b + 1)) - 1` before the normalization point and `MaskL = (1 << (b - 1)) - 1` afterward (see §4). The runner checks deterministic, contiguous, bounded chunks, their actual SHA-256 digests and observable delta reuse. It does not require Go's exact cut offsets or an internal hashing strategy.
 
 ### Subcommands
 
 #### 1. `cdc-sync chunk [--min-size <M>] [--avg-size <A>] [--max-size <X>] <FILE>`
-- Streams `<FILE>` through FastCDC and emits Canonical JSON (`#11`/`#24`) OR TSV? Let's emit Canonical JSON to `stdout`, exit `0`:
+- Streams `<FILE>` and emits Canonical JSON to `stdout`, exit `0`:
   ```json
   {
     "file_size": 4194304,
@@ -124,6 +120,7 @@ FUNCTION fastcdc_next_cut(buf: Bytes, start: int, end: int, min_sz: int, avg_sz:
 | `smoke` | `chunk_bounds_and_determinism` | Chunks deterministic 256 KB binary file; every non-final chunk satisfies `min_size <= len <= max_size`, sum of lengths equals file size, repeated runs identical | `CanonicalJSON` |
 | `conformance` | `shift_invariant_insert_delete_append_swap` | 4 binary edit scenarios on 512 KB pseudo-random payload: (a) insert 1 byte at offset 100 (`reuse_ratio >= 0.90`), (b) delete 37 bytes in middle (`>= 0.90`), (c) append 8 KB at tail (`>= 0.95`), (d) swap two 128 KB blocks (`>= 0.85`); `apply` matches `new` SHA-256 bit-for-bit in all 4 | `AllOf` (`CanonicalJSON` + `CustomFunc` SHA-256 & reuse ratio) |
 | `conformance` | `in_place_apply_atomic` | Runs `apply --old target --delta d --out target` verifying bit-exact reconstruction | `CustomFunc` |
+| `conformance` | `dedup_stats_without_delta` | `dedup-stats` on identical non-empty files reports full reuse and zero literal bytes without creating a delta | `CanonicalJSON` |
 | `adversarial` | `corrupt_delta_no_clobber` | Flips 1 byte in `<DELTA_CBOR>` (both payload & copy offset) and runs `apply --out target` → exits `1`, non-empty `stderr`, existing `target` untouched | `AllOf` (`ExitCode(1)` + `NonEmptyStderr` + `CustomFunc`) |
 | `adversarial` | `invalid_bounds_and_cli_errors` | `min > avg`, `avg > max`, non-power-of-2 `avg`, missing flags → exit `2` | `ExitAndNonEmptyStderr` |
 

@@ -1,10 +1,12 @@
 package suites
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,20 +48,20 @@ func s78GitPack() ChallengeSuite {
 					CustomRun:   s78RunAdversarial,
 				},
 				{
-					Name:               "stress_100_commits_repack_and_verify",
+					Name:               "stress_deep_delta_and_repack_1k",
 					Category:           "stress",
 					Description:        "10 vs 100 incremental commits + repack --prune + verify-pack + log",
-					Timeout:            50 * time.Second,
-					MaxWorkingRSSBytes: 96 * mib64,
+					Timeout:            60 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
-						MaxWorkingRSSBytes: 96 * mib64,
+						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s78MakeStress(10),
+							SmallCustomRun:  s78MakeStress(50),
 							MinBaseDuration: 30 * time.Millisecond,
 						},
 					},
-					CustomRun: s78MakeStress(100),
+					CustomRun: s78MakeStress(500),
 				},
 			}
 		},
@@ -275,6 +277,9 @@ func s78RunAdversarial(ctx CustomRunContext) CustomRunResult {
 		if strings.HasSuffix(e.Name(), ".pack") {
 			p := filepath.Join(packDir, e.Name())
 			raw, _ := os.ReadFile(p)
+			if len(raw) < 5 {
+				return CustomRunResult{Message: "pack missing/truncated before corruption fixture"}
+			}
 			raw[len(raw)-5] ^= 0xFF
 			_ = os.Chmod(p, 0o644)
 			_ = os.WriteFile(p, raw, 0o644)
@@ -313,15 +318,20 @@ func s78MakeStress(nCommits int) func(CustomRunContext) CustomRunResult {
 			return s8Fail("init failed", inv, peak, time.Since(start), o)
 		}
 		base := bytes.Repeat([]byte("stress-packfile-shared-chunk-0123456789\n"), 20)
+		commits := make([]string, 0, nCommits)
+		expected := make([][]byte, 0, nCommits)
 		for i := 0; i < nCommits; i++ {
 			cur := append(append([]byte{}, base...), []byte(fmt.Sprintf("commit=%d\n", i))...)
 			_ = s8WriteFile(filepath.Join(dir, "app.bin"), cur)
 			if o := run("add", "app.bin"); o.ExitCode != 0 {
 				return s8Fail("add failed", inv, peak, time.Since(start), o)
 			}
-			if o := run("commit", "-m", fmt.Sprintf("step-%d", i)); o.ExitCode != 0 {
+			o := run("commit", "-m", fmt.Sprintf("step-%d", i))
+			if o.ExitCode != 0 {
 				return s8Fail("commit failed", inv, peak, time.Since(start), o)
 			}
+			commits = append(commits, strings.TrimSpace(string(o.Stdout)))
+			expected = append(expected, cur)
 		}
 		if o := run("repack", "--prune"); o.ExitCode != 0 {
 			return s8Fail("repack failed", inv, peak, time.Since(start), o)
@@ -329,6 +339,56 @@ func s78MakeStress(nCommits int) func(CustomRunContext) CustomRunResult {
 		olog := run("log", "--oneline")
 		if olog.ExitCode != 0 || len(strings.Split(strings.TrimSpace(string(olog.Stdout)), "\n")) != nCommits {
 			return s8Fail("log count mismatch", inv, peak, time.Since(start), olog)
+		}
+
+		packs, e := filepath.Glob(filepath.Join(dir, ".git", "objects", "pack", "*.pack"))
+		if e != nil || len(packs) == 0 {
+			return CustomRunResult{Message: "missing packed history"}
+		}
+		for _, p := range packs {
+			v := run("verify-pack", p)
+			if v.ExitCode != 0 {
+				return s8Fail("verify-pack rejected packed history", inv, peak, time.Since(start), v)
+			}
+		}
+		for _, i := range []int{0, nCommits - 1} {
+			co := run("checkout", commits[i])
+			b, e := os.ReadFile(filepath.Join(dir, "app.bin"))
+			if co.ExitCode != 0 || e != nil || !bytes.Equal(b, expected[i]) {
+				return s8Fail("checkout returned incorrect blob", inv, peak, time.Since(start), co)
+			}
+		}
+		if git, err := exec.LookPath("git"); err == nil {
+			fc := exec.CommandContext(ctx.Ctx, git, "-C", dir, "fsck", "--strict", "--full")
+			if b, e := fc.CombinedOutput(); e != nil {
+				return CustomRunResult{Message: fmt.Sprintf("git fsck failed: %v %s", e, b)}
+			}
+			var requests strings.Builder
+			for _, h := range commits {
+				fmt.Fprintf(&requests, "%s:app.bin\n", h)
+			}
+			cmd := exec.CommandContext(ctx.Ctx, git, "-C", dir, "cat-file", "--batch")
+			cmd.Stdin = strings.NewReader(requests.String())
+			raw, e := cmd.Output()
+			if e != nil {
+				return CustomRunResult{Message: "git could not read packed objects: " + e.Error()}
+			}
+			r := bufio.NewReader(bytes.NewReader(raw))
+			for i, w := range expected {
+				line, e := r.ReadString('\n')
+				fields := strings.Fields(line)
+				if e != nil || len(fields) != 3 || fields[1] != "blob" || fields[2] != fmt.Sprint(len(w)) {
+					return CustomRunResult{Message: fmt.Sprintf("wrong packed blob header at commit %d", i)}
+				}
+				b := make([]byte, len(w))
+				if _, e := io.ReadFull(r, b); e != nil || !bytes.Equal(b, w) {
+					return CustomRunResult{Message: fmt.Sprintf("wrong packed file at commit %d", i)}
+				}
+				sep, e := r.ReadByte()
+				if e != nil || sep != '\n' {
+					return CustomRunResult{Message: "bad git cat-file batch framing"}
+				}
+			}
 		}
 		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: inv}
 	}

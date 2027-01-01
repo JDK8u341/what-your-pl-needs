@@ -1,15 +1,15 @@
 package suites
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func suite50JsonrpcIPC() ChallengeSuite {
@@ -31,46 +31,122 @@ func makeLSPFrame(payload string) []byte {
 }
 
 func readAllLSPFrames(raw []byte) ([][]byte, error) {
-	br := bufio.NewReader(bytes.NewReader(raw))
 	var frames [][]byte
-	for {
-		contentLen := -1
-		for {
-			line, err := br.ReadString('\n')
-			if err == io.EOF && line == "" {
-				if contentLen >= 0 {
-					return nil, fmt.Errorf("unexpected EOF inside headers")
-				}
-				return frames, nil
+	for len(raw) > 0 {
+		end := bytes.Index(raw, []byte("\r\n\r\n"))
+		if end < 0 {
+			return nil, fmt.Errorf("incomplete frame header")
+		}
+		n := -1
+		for _, line := range strings.Split(string(raw[:end]), "\r\n") {
+			name, val, ok := strings.Cut(line, ":")
+			if !ok || name == "" {
+				return nil, fmt.Errorf("invalid frame header")
 			}
+			if !strings.EqualFold(name, "Content-Length") {
+				continue
+			}
+			if n != -1 {
+				return nil, fmt.Errorf("duplicate Content-Length")
+			}
+			val = strings.Trim(val, " \t")
+			if val == "" || strings.Trim(val, "0123456789") != "" {
+				return nil, fmt.Errorf("invalid Content-Length")
+			}
+			var err error
+			n, err = strconv.Atoi(val)
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("invalid Content-Length")
 			}
-			line = strings.TrimRight(line, "\r\n")
-			if line == "" {
-				break
-			}
-			if idx := strings.IndexByte(line, ':'); idx > 0 {
-				k := strings.ToLower(strings.TrimSpace(line[:idx]))
-				v := strings.TrimSpace(line[idx+1:])
-				if k == "content-length" {
-					n, perr := strconv.Atoi(v)
-					if perr != nil || n < 0 {
-						return nil, fmt.Errorf("invalid Content-Length %q", v)
+		}
+		raw = raw[end+4:]
+		if n < 0 || n > len(raw) {
+			return nil, fmt.Errorf("missing length or truncated frame")
+		}
+		frames = append(frames, raw[:n])
+		raw = raw[n:]
+	}
+	return frames, nil
+}
+
+// Verify JSON semantics, not a serializer's choice of Unicode escapes,
+// whitespace, or key order. Responses may arrive out of order: use the ID.
+type rpcWant struct {
+	id      any
+	result  any
+	code    int
+	compact bool
+}
+
+func rpcOK(id, result any) rpcWant    { return rpcWant{id: id, result: result} }
+func rpcErr(id any, code int) rpcWant { return rpcWant{id: id, code: code} }
+func rpcN(i int) float64              { return float64(i) } // All numeric IDs in these fixtures are exact small integers.
+func rpcWriteOK() map[string]any      { return map[string]any{"ok": true} }
+func rpcGetVal(s any) map[string]any  { return map[string]any{"found": s != nil, "value": s} }
+func verifyRPCReplies(frames [][]byte, wants []rpcWant) error {
+	if len(frames) != len(wants) {
+		return fmt.Errorf("got %d replies, want %d", len(frames), len(wants))
+	}
+	// A pair can share a null ID (e.g. malformed JSON and the empty batch).
+	byID := make(map[any][]rpcWant, len(wants))
+	for _, w := range wants {
+		byID[w.id] = append(byID[w.id], w)
+	}
+	for _, frame := range frames {
+		var m map[string]any
+		if err := json.Unmarshal(frame, &m); err != nil || !utf8.Valid(frame) || m["jsonrpc"] != "2.0" {
+			return fmt.Errorf("invalid JSON-RPC response")
+		}
+		id, ok := m["id"]
+		if !ok {
+			return fmt.Errorf("missing id")
+		}
+		switch id.(type) {
+		case string, float64, nil:
+		default:
+			return fmt.Errorf("invalid id type")
+		}
+		list := byID[id]
+		hit := -1
+		for i, w := range list {
+			got, hasResult := m["result"]
+			rawErr, hasErr := m["error"]
+			if w.code != 0 {
+				e, ok := rawErr.(map[string]any)
+				if !hasErr || hasResult || !ok || e["code"] != float64(w.code) {
+					continue
+				}
+				if _, ok := e["message"].(string); !ok {
+					continue
+				}
+			} else {
+				if !hasResult || hasErr {
+					continue
+				}
+				if w.compact {
+					obj, ok := got.(map[string]any)
+					if !ok {
+						continue
 					}
-					contentLen = n
+					live, ok1 := obj["live_keys"].(float64)
+					before, ok2 := obj["before_bytes"].(float64)
+					after, ok3 := obj["after_bytes"].(float64)
+					if !ok1 || !ok2 || !ok3 || live != 1 || before <= 0 || after <= 0 {
+						continue
+					}
+				} else if !reflect.DeepEqual(got, w.result) {
+					continue
 				}
 			}
+			hit = i
+			break
 		}
-		if contentLen < 0 {
-			return nil, fmt.Errorf("missing Content-Length")
+		if hit < 0 {
+			return fmt.Errorf("unexpected/incorrect response for id=%v", id)
 		}
-		body := make([]byte, contentLen)
-		if _, err := io.ReadFull(br, body); err != nil {
-			return nil, err
-		}
-		frames = append(frames, body)
+		byID[id] = append(list[:hit], list[hit+1:]...)
 	}
+	return nil
 }
 
 func buildCases50JsonrpcIPC() []TestCase {
@@ -99,6 +175,10 @@ func buildCases50JsonrpcIPC() []TestCase {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 6 frames, got %d err=%v", len(frames1), err)}
 				}
 
+				okReply := rpcWriteOK()
+				if err := verifyRPCReplies(frames1, []rpcWant{rpcOK(rpcN(1), okReply), rpcOK(rpcN(2), okReply), rpcOK(rpcN(3), okReply), rpcOK(rpcN(4), okReply), {id: rpcN(5), compact: true}, rpcOK(rpcN(6), okReply)}); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
 				// Restart on same db (verifies LOCK released & WAL persistence!)
 				var in2 bytes.Buffer
 				in2.Write(makeLSPFrame(`{"jsonrpc":"2.0","method":"kv.get","params":{"key":"alpha"},"id":10}`))
@@ -111,8 +191,8 @@ func buildCases50JsonrpcIPC() []TestCase {
 				if err != nil || len(frames2) != 2 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("serve2 frames=%d err=%v", len(frames2), err)}
 				}
-				if !strings.Contains(string(frames2[0]), `"value":"v2"`) || !strings.Contains(string(frames2[1]), `"found":false`) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("restart state mismatch: %s / %s", frames2[0], frames2[1])}
+				if err := verifyRPCReplies(frames2, []rpcWant{rpcOK(rpcN(10), rpcGetVal("v2")), rpcOK(rpcN(11), rpcGetVal(nil))}); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
 				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, r2.PeakRSSBytes)}
 			},
@@ -152,17 +232,34 @@ func buildCases50JsonrpcIPC() []TestCase {
 				if err != nil || len(frames) != 7 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 7 frames (silent notifs omitted), got %d err=%v", len(frames), err)}
 				}
-				if !strings.Contains(string(frames[0]), `"posVal"`) ||
-					!strings.Contains(string(frames[1]), `-32700`) ||
-					!strings.Contains(string(frames[2]), `-32600`) ||
-					!strings.Contains(string(frames[3]), `-32601`) ||
-					!strings.Contains(string(frames[4]), `-32602`) ||
-					!strings.Contains(string(frames[5]), `-32600`) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("error codes mismatch: %s | %s | %s | %s | %s", frames[1], frames[2], frames[3], frames[4], frames[5])}
+				var single, batch [][]byte
+				for _, frame := range frames {
+					t := bytes.TrimSpace(frame)
+					if len(t) > 0 && t[0] == '[' {
+						if batch != nil {
+							return CustomRunResult{Message: "duplicate batch"}
+						}
+						var a []json.RawMessage
+						if err := json.Unmarshal(t, &a); err != nil {
+							return CustomRunResult{Message: "invalid response batch"}
+						}
+						for _, v := range a {
+							batch = append(batch, v)
+						}
+					} else {
+						single = append(single, t)
+					}
 				}
-				var batchArr []any
-				if err := json.Unmarshal(frames[6], &batchArr); err != nil || len(batchArr) != 2 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 2-element batch response, got %s", frames[6])}
+				wants := []rpcWant{rpcOK("g1", rpcGetVal("posVal")), rpcErr(nil, -32700), rpcErr(rpcN(2), -32600), rpcErr(rpcN(3), -32601), rpcErr(rpcN(4), -32602), rpcErr(nil, -32600)}
+				if err := verifyRPCReplies(single, wants); err != nil {
+					// JSON-RPC permits null for an invalid request whose ID cannot be established.
+					wants[2].id = nil
+					if err := verifyRPCReplies(single, wants); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+				}
+				if err := verifyRPCReplies(batch, []rpcWant{rpcOK(rpcN(5), map[string]any{"ok": rpcN(1)}), rpcErr(rpcN(6), -32601)}); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 			},
@@ -213,8 +310,12 @@ func buildCases50JsonrpcIPC() []TestCase {
 				if ferr != nil || len(frames) != 11 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 11 responses, got %d ferr=%v", len(frames), ferr)}
 				}
-				if !strings.Contains(string(frames[0]), "café🚀") {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("UTF-8 emoji corrupted: %s", frames[0])}
+				wants := []rpcWant{rpcOK(rpcN(1), map[string]any{"text": "café🚀"})}
+				for id := 2; id <= 11; id++ {
+					wants = append(wants, rpcOK(rpcN(id), rpcWriteOK()))
+				}
+				if err := verifyRPCReplies(frames, wants); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
 				return CustomRunResult{Passed: true, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes}
 			},
@@ -258,20 +359,55 @@ func makeJSONRPCStressRun(n int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		db := filepath.Join(ctx.WorkDir, fmt.Sprintf("rpc_scale_%d", n))
 		var in bytes.Buffer
+		var wants []rpcWant
 		for i := 0; i < n; i++ {
 			if i%2 == 0 {
+				wants = append(wants, rpcOK(rpcN(i+1), rpcWriteOK()))
 				in.Write(makeLSPFrame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"kv.put","params":{"key":"k%d","value":"val_%d"},"id":%d}`, i%200, i, i+1)))
 			} else {
+				wants = append(wants, rpcOK(rpcN(i+1), rpcGetVal(fmt.Sprintf("val_%d", i-1))))
 				in.Write(makeLSPFrame(fmt.Sprintf(`{"jsonrpc":"2.0","method":"kv.get","params":{"key":"k%d"},"id":%d}`, (i-1)%200, i+1)))
 			}
 		}
-		res := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "serve", "--db", db), ctx.WorkDir, ctx.Env, in.Bytes(), ctx.Timeout)
+		mp, err := ctx.StartManaged(ManagedProcSpec{Argv: append(append([]string(nil), ctx.BaseCmd...), "serve", "--db", db), CommandBaseDir: ctx.CommandBaseDir, WorkDir: ctx.WorkDir, Env: ctx.Env, Timeout: ctx.Timeout})
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		// Bound the writer as well as the reader if the child never consumes stdin.
+		done := make(chan error, 1)
+		go func() {
+			w := mp.Stdin()
+			defer w.Close()
+			raw := in.Bytes()
+			steps := []int{1, 17, 4093, 73, 8191}
+			for i := 0; len(raw) > 0; i++ {
+				n := min(len(raw), steps[i%len(steps)])
+				k, e := w.Write(raw[:n])
+				if e != nil {
+					done <- e
+					return
+				}
+				if k != n {
+					done <- fmt.Errorf("short write")
+					return
+				}
+				raw = raw[n:]
+			}
+			done <- nil
+		}()
+		res := mp.Wait(ctx.Timeout)
+		if e := <-done; e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
 		if res.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("rpc scale %d exit=%d err=%s", n, res.ExitCode, res.Stderr), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 		}
 		frames, err := readAllLSPFrames(res.Stdout)
 		if err != nil || len(frames) != n {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("rpc scale %d frames=%d want=%d err=%v", n, len(frames), n, err)}
+		}
+		if err := verifyRPCReplies(frames, wants); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 	}

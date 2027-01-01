@@ -225,7 +225,7 @@ FUNCTION parse_argv(root_spec, argv, env_lookup) -> ParseOutcome:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_large_schema_argv` | Schema with 200 flags + $N = 200$ vs $10N = 2{,}000$ repeated short flags & variadic args (~10 KB cmdline, safe under Windows 32 KB limit) | Exact output, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MB`, timeout `15s` | `DP-01`, `DP-04` (Windows 32 KB cmdline safe!) |
+| `stress_large_schema_argv` | Schema with 200 flags + $N = 200$ vs $10N = 2{,}000$ repeated short flags & variadic args (~10 KB cmdline, safe under Windows 32 KB limit) | Exact output, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `15s` | `DP-01`, `DP-04` (Windows 32 KB cmdline safe!) |
 
 ---
 

@@ -140,9 +140,9 @@ FUNCTION missing_witness(P: Matrix, q: Row, sigma_ctors) -> Option<Row>:
 ### Gate 1 — Functional, Conformance & Adversarial Correctness
 | Tier | Case ID | Description | Oracle |
 | :--- | :--- | :--- | :--- |
-| `smoke` | `tc_polymorphic_let_and_adt` | Infer canonical principal types (`'a -> 'a`, `('b -> 'c) -> ('a -> 'b) -> 'a -> 'c`, `map`, recursive `'a list` ADT, records, modules) | `CanonicalJSON` / `ExactTextLines` |
-| `conformance` | `tc_occurs_value_restriction_and_maranget` | Reject `fun x -> x x` (`E_OCCURS_CHECK`); enforce Value Restriction (`let r = ref_like ()`); detect missing ADT pattern (`E_NON_EXHAUSTIVE` with exact counterexample) and redundant arm; verify exact `(start_line, start_col, end_line, end_col)` spans across multi-error file | `CanonicalJSON` |
-| `adversarial` | `tc_nested_comments_unbound_and_cycles` | Deeply nested `(* (* ... *) *)` comments, unbound identifiers, cyclic type aliases / module imports, bad CLI flags → exit `1`/`2` cleanly | `ExitAndNonEmptyStderr` |
+| `smoke` | `tc_polymorphic_let_and_adt` | Infer canonical principal types (`'a -> 'a`, `('a -> 'b) -> ('c -> 'a) -> 'c -> 'b`, `map`, recursive `'a list` ADT, records, modules) | `CanonicalJSON` / `ExactTextLines` |
+| `conformance` | `tc_occurs_value_restriction_and_maranget` | Reject `fun x -> x x` (`E_OCCURS_CHECK`); enforce Value Restriction (`let r = ref_like ()`); detect missing ADT pattern (`E_NON_EXHAUSTIVE` with exact counterexample) and redundant arm; verify source-anchored, one-based Unicode-scalar coordinates with exclusive ends across a multi-error file (the relevant token or enclosing offending construct), with recovery for later independent declarations | `CanonicalJSON` |
+| `adversarial` | `tc_nested_comments_unbound_and_cycles` | 128-level nested comments (valid), unclosed nested comments, unbound identifiers (`E_UNBOUND_IDENT`), cyclic type aliases (`E_CYCLIC_TYPE`) / mutually dependent module opens (`E_CYCLIC_MODULE` or `E_UNBOUND_MODULE` for sequential imports), bad CLI flags → exit `1`/`2` cleanly | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |

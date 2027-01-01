@@ -65,6 +65,11 @@ int main(int argc, char **argv) {
         printf("bad <tag> & \"quote\" 'apos' here\n");
         return 1;
     }
+    if (strcmp(argv[1], "heavy") == 0) {
+        char b[8192]; memset(b,'x',sizeof(b));
+        for (int i=0;i<16;i++) { if(fwrite(b,1,sizeof(b),stdout)!=sizeof(b) || fwrite(b,1,sizeof(b),stderr)!=sizeof(b)) return 3; }
+        return 0;
+    }
     if (strcmp(argv[1], "spin") == 0) {
         while (1) { sleep_ms(100); }
         return 0;
@@ -141,25 +146,12 @@ mode = "exit"
 				if res.ExitCode != 1 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1, got %d out=%s err=%s", res.ExitCode, res.Stdout, res.Stderr)}
 				}
-				var m map[string]any
-				if err := json.Unmarshal(res.Stdout, &m); err != nil {
-					return CustomRunResult{Passed: false, Message: err.Error()}
-				}
-				if int(m["total"].(float64)) != 6 || int(m["passed"].(float64)) != 1 || int(m["skipped"].(float64)) != 1 ||
-					int(m["failed"].(float64)) != 2 || int(m["timeout"].(float64)) != 1 || int(m["crashed"].(float64)) != 1 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("unexpected suite counts: %v", m)}
-				}
-
 				xmlBytes, err := os.ReadFile(junitPath)
 				if err != nil {
-					return CustomRunResult{Passed: false, Message: err.Error()}
+					return CustomRunResult{Message: err.Error()}
 				}
-				var parsed struct {
-					XMLName xml.Name `xml:"testsuite"`
-					Tests   int      `xml:"tests,attr"`
-				}
-				if err := xml.Unmarshal(xmlBytes, &parsed); err != nil || parsed.Tests != 6 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("invalid JUnit XML: err=%v xml=%s", err, xmlBytes)}
+				if err := verifyBenchSuiteReports(res.Stdout, xmlBytes, map[string]string{"t_tap_pass": "passed", "t_tap_skip": "skipped", "t_exit_fail": "failed", "t_crash": "crashed", "t_xml_chars": "failed", "t_timeout": "timeout"}); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 			},
@@ -177,19 +169,20 @@ mode = "exit"
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("bench exit=%d err=%s", res.ExitCode, res.Stderr)}
 				}
 				var m map[string]any
-				_ = json.Unmarshal(res.Stdout, &m)
-				// Sorted: [10, 11, 12, 12, 13, 14, 100]
-				// Q1 (p=0.25, idx=1.5) = 11.5, Median (p=0.5, idx=3) = 12, Q3 (p=0.75, idx=4.5) = 13.5, IQR = 2.0
-				// Upper fence = 13.5 + 3.0 = 16.5 -> 100 is 1 outlier! Filtered mean = (10+11+12+12+13+14)/6 = 12.0
-				// Raw mean = 172/7 = 24.571428571428573, sample stddev = 33.2959314
-				// p95 (idx=0.95*6=5.7) = 14*0.3 + 100*0.7 = 74.2
-				if int(m["outliers"].(float64)) != 1 || int(m["filtered_count"].(float64)) != 6 ||
-					math.Abs(m["median_us"].(float64)-12.0) > 1e-6 ||
-					math.Abs(m["iqr_us"].(float64)-2.0) > 1e-6 ||
-					math.Abs(m["filtered_mean_us"].(float64)-12.0) > 1e-6 ||
-					math.Abs(m["mean_us"].(float64)-172.0/7.0) > 1e-6 ||
-					math.Abs(m["p95_us"].(float64)-74.2) > 1e-6 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("stats mismatch: %v", m)}
+				if err := json.Unmarshal(res.Stdout, &m); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				mean := 172.0 / 7
+				var ss float64
+				for _, v := range []float64{10, 12, 11, 13, 12, 14, 100} {
+					ss += (v - mean) * (v - mean)
+				}
+				want := map[string]float64{"count": 7, "filtered_count": 6, "outliers": 1, "min_us": 10, "max_us": 100, "mean_us": mean, "stddev_us": math.Sqrt(ss / 6), "median_us": 12, "iqr_us": 2, "filtered_mean_us": 12, "p95_us": 74.2, "p99_us": 94.84}
+				for field, value := range want {
+					got, ok := m[field].(float64)
+					if !ok || math.Abs(got-value) > 1e-6 {
+						return CustomRunResult{Message: fmt.Sprintf("wrong %s: %v, want %v", field, m[field], value)}
+					}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration}
 			},
@@ -288,15 +281,17 @@ func makeBenchSuiteScalingRun(n int) func(CustomRunContext) CustomRunResult {
 		}
 		h := tomlEscPath(helper)
 		var b strings.Builder
-		b.WriteString("timeout_ms = 500\n")
+		b.WriteString("timeout_ms = 300\n")
+		modes := []string{"tap_ok", "tap_skip", "xml_chars", "spin", "heavy"}
+		want := make(map[string]string, n)
 		for i := 0; i < n; i++ {
-			mode := "tap_ok"
-			if i%5 == 1 {
-				mode = "tap_skip"
-			} else if i%5 == 2 {
-				mode = "xml_chars"
+			name := fmt.Sprintf("case_%03d", i)
+			mode := "exit"
+			if i%5 < 2 {
+				mode = "tap"
 			}
-			fmt.Fprintf(&b, "[[tests]]\nname = \"case_%03d\"\ncmd = [\"%s\", \"%s\"]\n\n", i, h, mode)
+			want[name] = []string{"passed", "skipped", "failed", "timeout", "passed"}[i%5]
+			fmt.Fprintf(&b, "[[tests]]\nname = %q\ncmd = [\"%s\", %q]\nmode = %q\n\n", name, h, modes[i%5], mode)
 		}
 		suiteP := filepath.Join(ctx.WorkDir, fmt.Sprintf("s_%d.toml", n))
 		junitP := filepath.Join(ctx.WorkDir, fmt.Sprintf("j_%d.xml", n))
@@ -307,12 +302,68 @@ func makeBenchSuiteScalingRun(n int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1 (xml_chars fails), got %d stderr=%s", res.ExitCode, res.Stderr), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 		}
 		xmlB, _ := os.ReadFile(junitP)
-		var parsed struct {
-			Tests int `xml:"tests,attr"`
-		}
-		if err := xml.Unmarshal(xmlB, &parsed); err != nil || parsed.Tests != n {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("invalid junit %d: %v", n, err)}
+		if err := verifyBenchSuiteReports(res.Stdout, xmlB, want); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 1, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 	}
+}
+
+func verifyBenchSuiteReports(data, doc []byte, want map[string]string) error {
+	var rep struct {
+		Total, Passed, Failed, Skipped, Timeout, Crashed *int
+		Cases                                            []struct {
+			Name, Status string
+			Code         *int     `json:"exit_code"`
+			Duration     *float64 `json:"duration_ms"`
+		}
+	}
+	counts := map[string]int{}
+	for _, status := range want {
+		counts[status]++
+	}
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return err
+	}
+	eq := func(p *int, n int) bool { return p != nil && *p == n }
+	if !eq(rep.Total, len(want)) || !eq(rep.Passed, counts["passed"]) || !eq(rep.Failed, counts["failed"]) || !eq(rep.Skipped, counts["skipped"]) || !eq(rep.Timeout, counts["timeout"]) || !eq(rep.Crashed, counts["crashed"]) || len(rep.Cases) != len(want) {
+		return fmt.Errorf("wrong JSON case counts")
+	}
+	seen := map[string]bool{}
+	for _, c := range rep.Cases {
+		st, ok := want[c.Name]
+		if !ok || seen[c.Name] || c.Status != st || c.Code == nil || c.Duration == nil || *c.Duration < 0 {
+			return fmt.Errorf("wrong case report for %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	var x struct {
+		XMLName xml.Name `xml:"testsuite"`
+		Tests   *int     `xml:"tests,attr"`
+		Fails   *int     `xml:"failures,attr"`
+		Errors  *int     `xml:"errors,attr"`
+		Skips   *int     `xml:"skipped,attr"`
+		Cases   []struct {
+			Name    string    `xml:"name,attr"`
+			Time    *float64  `xml:"time,attr"`
+			Failure *struct{} `xml:"failure"`
+			Error   *struct{} `xml:"error"`
+			Skip    *struct{} `xml:"skipped"`
+		} `xml:"testcase"`
+	}
+	if err := xml.Unmarshal(doc, &x); err != nil {
+		return err
+	}
+	if !eq(x.Tests, len(want)) || !eq(x.Fails, counts["failed"]) || !eq(x.Errors, counts["crashed"]+counts["timeout"]) || !eq(x.Skips, counts["skipped"]) || len(x.Cases) != len(want) {
+		return fmt.Errorf("wrong JUnit case counts")
+	}
+	seen = map[string]bool{}
+	for _, c := range x.Cases {
+		st, ok := want[c.Name]
+		if !ok || seen[c.Name] || c.Time == nil || *c.Time < 0 || (c.Failure != nil) != (st == "failed") || (c.Skip != nil) != (st == "skipped") || (c.Error != nil) != (st == "timeout" || st == "crashed") {
+			return fmt.Errorf("incorrect JUnit case %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	return nil
 }

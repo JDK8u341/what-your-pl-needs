@@ -169,7 +169,7 @@ FUNCTION navigate_for_table_header(root: TableNode, path: List<String>, is_array
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_scaling_tables` | TOML document with $N = 1{,}000$ vs $10N = 10{,}000$ nested `[[items]]` entries + dotted keys via `decode` | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 64 MB`, timeout `30s` | `DP-01`, `DP-13` |
+| `stress_scaling_tables` | TOML document with $N = 1{,}000$ vs $10N = 10{,}000$ nested `[[items]]` entries + dotted keys via `decode` | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-01`, `DP-13` |
 
 ---
 

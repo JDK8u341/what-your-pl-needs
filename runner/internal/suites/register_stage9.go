@@ -148,6 +148,10 @@ func s9DecodePNG(path string) (*image.NRGBA, error) {
 	if err != nil {
 		return nil, err
 	}
+	return s9DecodePNGBytes(raw)
+}
+
+func s9DecodePNGBytes(raw []byte) (*image.NRGBA, error) {
 	img, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err

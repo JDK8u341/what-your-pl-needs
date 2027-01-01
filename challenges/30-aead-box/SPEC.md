@@ -146,7 +146,8 @@ FUNCTION poly1305_mac(key32: Bytes[32], msg: Bytes) -> Bytes[16]:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_aead_2mb_scaling` | `seal` + `open` (and `box-seal` + `box-open`) on `N=200 KB` vs `10N=2 MB` binary payloads | Exact SHA/byte match, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-14` |
+| `stress_aead_2mb_scaling` | AEAD seal/open on N=200 KB vs 10N=2 MB binary payloads | Exact SHA/byte match, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-14` |
+| `stress_box_2mb_scaling` | BOX1 box-seal/box-open on N=200 KB vs 10N=2 MB binary payloads | Exact SHA/byte match, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-14` |
 
 ---
 

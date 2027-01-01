@@ -230,17 +230,19 @@ func (s *PTYSession) WaitGrid(pred func(lines []string, row, col int) bool, time
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		lines := s.vt.Lines()
-		r, c := s.vt.Cursor()
-		if pred(lines, r, c) {
-			return nil
-		}
-
+		// Subscribe before reading the VT grid. Otherwise a render between
+		// the predicate and channel capture may close the old channel,
+		// leaving this waiter asleep on the new one until its deadline.
 		s.mu.Lock()
 		eof := s.outputEOF
 		done := s.waitDone
 		ch := s.changedCh
 		s.mu.Unlock()
+		lines := s.vt.Lines()
+		r, c := s.vt.Cursor()
+		if pred(lines, r, c) {
+			return nil
+		}
 
 		if eof && done {
 			// Re-check once after final drain.

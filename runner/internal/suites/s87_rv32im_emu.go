@@ -1,9 +1,12 @@
 package suites
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -51,18 +54,18 @@ func s87Rv32imEmu() ChallengeSuite {
 				{
 					Name:               "stress_2m_instructions_crc_sort",
 					Category:           "stress",
-					Description:        "Execute deterministic RV32IM loop running N=200k vs 10N=2M instructions",
+					Description:        "Execute guest CRC-32 and QuickSort; approximately 200k vs 2M guest instructions",
 					Timeout:            45 * time.Second,
 					MaxWorkingRSSBytes: 48 * mib64,
 					Stress: &StressSpec{
 						MaxWorkingRSSBytes: 48 * mib64,
 						Scaling: &ScalingSpec{
 							MaxRatio:        25.0,
-							SmallCustomRun:  s87MakeStress(100000),
+							SmallCustomRun:  s87MakeStress(1),
 							MinBaseDuration: 10 * time.Millisecond,
 						},
 					},
-					CustomRun: s87MakeStress(1000000),
+					CustomRun: s87MakeStress(10),
 				},
 			}
 		},
@@ -207,7 +210,7 @@ func s87RunRV32I(ctx CustomRunContext) CustomRunResult {
 		// Store 0x81 at 0x20000: lb -> -127, lbu -> 129
 		rvU(0x20000, 11, 0x37),
 		rvI(0x81, 0, 0, 12, 0x13),
-		rvS(0, 12, 11, 0), // sb a2, 0(a1)
+		rvS(0, 12, 11, 0),       // sb a2, 0(a1)
 		rvI(0, 11, 0, 13, 0x03), // lb a3, 0(a1)
 		rvI(0, 11, 4, 14, 0x03), // lbu a4, 0(a1)
 		rvI(129, 0, 0, 28, 0x13),
@@ -246,20 +249,20 @@ func s87RunRV32M(ctx CustomRunContext) CustomRunResult {
 	defer clean()
 
 	code := []uint32{
-		rvU(0x80000000, 5, 0x37),      // t0 = INT32_MIN
-		rvI(-1, 0, 0, 6, 0x13),        // t1 = -1
-		rvR(0x01, 6, 5, 4, 7),         // div t2, t0, t1 -> INT32_MIN
-		rvR(0x01, 6, 5, 6, 28),        // rem t3, t0, t1 -> 0
-		rvR(0x01, 0, 5, 4, 29),        // div t4, t0, x0 -> -1
-		rvR(0x01, 0, 5, 6, 30),        // rem t5, t0, x0 -> t0
-		rvB(0, 5, 7, 1),               // bne t2, t0, fail [6]
-		rvB(0, 0, 28, 1),              // bne t3, x0, fail [7]
-		rvB(0, 6, 29, 1),              // bne t4, -1, fail [8]
-		rvB(0, 5, 30, 1),              // bne t5, t0, fail [9]
+		rvU(0x80000000, 5, 0x37), // t0 = INT32_MIN
+		rvI(-1, 0, 0, 6, 0x13),   // t1 = -1
+		rvR(0x01, 6, 5, 4, 7),    // div t2, t0, t1 -> INT32_MIN
+		rvR(0x01, 6, 5, 6, 28),   // rem t3, t0, t1 -> 0
+		rvR(0x01, 0, 5, 4, 29),   // div t4, t0, x0 -> -1
+		rvR(0x01, 0, 5, 6, 30),   // rem t5, t0, x0 -> t0
+		rvB(0, 5, 7, 1),          // bne t2, t0, fail [6]
+		rvB(0, 0, 28, 1),         // bne t3, x0, fail [7]
+		rvB(0, 6, 29, 1),         // bne t4, -1, fail [8]
+		rvB(0, 5, 30, 1),         // bne t5, t0, fail [9]
 		// mulhu (-1, -1) = 0xFFFFFFFE
-		rvR(0x01, 6, 6, 3, 7),         // mulhu t2, -1, -1
+		rvR(0x01, 6, 6, 3, 7), // mulhu t2, -1, -1
 		rvI(-2, 0, 0, 28, 0x13),
-		rvB(0, 28, 7, 1),              // bne t2, -2, fail [12]
+		rvB(0, 28, 7, 1), // bne t2, -2, fail [12]
 		rvI(0, 0, 0, 10, 0x13),
 		rvI(93, 0, 0, 17, 0x13),
 		0x00000073,
@@ -320,36 +323,172 @@ func s87RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: peak, InvocationCount: 3}
 }
 
-func s87MakeStress(iters int) func(CustomRunContext) CustomRunResult {
-	return func(ctx CustomRunContext) CustomRunResult {
-		if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-			return CustomRunResult{Message: ctx.Ctx.Err().Error(), TimedOut: true}
+// Assemble the fixture program from explicit RV32I encodings. Each round
+// computes CRC-32/IEEE over 3200 bytes and quicksorts 32 signed 32-bit values,
+// including duplicates and negatives, then writes the actual results.
+func s87CRCQuickSort(rounds int) ([]byte, []byte) {
+	const dataAddr = 0x20000
+	const n = 3200
+	const count = 32
+	data := make([]byte, n+count*4+4+count*4)
+	rng := s7NewSplitMix64(870087)
+	for i := 0; i < n; i++ {
+		data[i] = byte(rng.next())
+	}
+	nums := make([]int32, count)
+	for i := range nums {
+		nums[i] = int32(rng.next()%51) - 25
+		binary.LittleEndian.PutUint32(data[n+i*4:], uint32(nums[i]))
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	want := make([]byte, 4+count*4)
+	binary.LittleEndian.PutUint32(want, crc32.ChecksumIEEE(data[:n]))
+	for i, x := range nums {
+		binary.LittleEndian.PutUint32(want[4+i*4:], uint32(x))
+	}
+	var code []uint32
+	emit := func(x uint32) { code = append(code, x) }
+	marks := map[string]int{}
+	type fix struct {
+		at           int
+		label        string
+		rs1, rs2, f3 uint32
+		jump         bool
+	}
+	var fixes []fix
+	label := func(name string) { marks[name] = len(code) }
+	br := func(label string, rs1, rs2, f3 uint32) {
+		fixes = append(fixes, fix{len(code), label, rs1, rs2, f3, false})
+		emit(0)
+	}
+	jmp := func(label string) { fixes = append(fixes, fix{at: len(code), label: label, jump: true}); emit(0) }
+	addi := func(rd, rs uint32, n int32) { emit(rvI(n, rs, 0, rd, 0x13)) }
+	li := func(rd uint32, v uint32) {
+		hi := (v + 0x800) & 0xfffff000
+		emit(rvU(hi, rd, 0x37))
+		addi(rd, rd, int32(v-hi))
+	}
+	lw := func(rd, rs uint32, k int32) { emit(rvI(k, rs, 2, rd, 0x03)) }
+	sw := func(src, base uint32, k int32) { emit(rvS(k, src, base, 2)) }
+	mov := func(rd, rs uint32) { addi(rd, rs, 0) }
+	li(18, uint32(rounds))
+	li(19, dataAddr)
+	li(20, 0xedb88320)
+	li(21, dataAddr+n)
+	li(22, dataAddr+n+count*4+4)
+	addi(23, 22, -4)
+	label("round")
+	addi(5, 0, -1)
+	mov(6, 19)
+	mov(7, 21)
+	label("byte")
+	emit(rvI(0, 6, 4, 9, 0x03))
+	emit(rvR(0, 9, 5, 4, 5))
+	addi(8, 0, 8)
+	label("bit")
+	emit(rvI(1, 5, 7, 9, 0x13))
+	emit(rvR(0x20, 9, 0, 0, 9))
+	emit(rvR(0, 20, 9, 7, 9))
+	emit(rvI(1, 5, 5, 5, 0x13))
+	emit(rvR(0, 9, 5, 4, 5))
+	addi(8, 8, -1)
+	br("bit", 8, 0, 1)
+	addi(6, 6, 1)
+	br("byte", 6, 7, 1)
+	emit(rvI(-1, 5, 4, 5, 0x13))
+	sw(5, 23, 0)
+	// Fresh working copy for every round.
+	mov(5, 21)
+	mov(6, 22)
+	addi(7, 22, count*4)
+	label("copy")
+	lw(8, 5, 0)
+	sw(8, 6, 0)
+	addi(5, 5, 4)
+	addi(6, 6, 4)
+	br("copy", 6, 7, 1)
+	// Iterative quicksort using a stack of inclusive address-range pairs.
+	// Partition by signed comparison with the last element (Lomuto).
+	mov(24, 2)
+	addi(2, 2, -8)
+	sw(22, 2, 0)
+	addi(5, 22, (count-1)*4)
+	sw(5, 2, 4)
+	label("pop")
+	br("done_sort", 2, 24, 0)
+	lw(5, 2, 0)
+	lw(6, 2, 4)
+	addi(2, 2, 8)
+	br("pop", 5, 6, 7) // BGEU low,high
+	lw(7, 6, 0)
+	mov(8, 5)
+	mov(9, 5)
+	label("partition")
+	br("pivot", 9, 6, 7)
+	lw(10, 9, 0)
+	br("next", 7, 10, 4) // pivot < current
+	lw(11, 8, 0)
+	sw(10, 8, 0)
+	sw(11, 9, 0)
+	addi(8, 8, 4)
+	label("next")
+	addi(9, 9, 4)
+	jmp("partition")
+	label("pivot")
+	lw(10, 8, 0)
+	sw(10, 6, 0)
+	sw(7, 8, 0)
+	// Stack push only nonempty ranges; low/high are known positive RAM addresses.
+	br("right", 5, 8, 7)
+	addi(2, 2, -8)
+	sw(5, 2, 0)
+	addi(10, 8, -4)
+	sw(10, 2, 4)
+	label("right")
+	br("pop", 8, 6, 7)
+	addi(2, 2, -8)
+	addi(10, 8, 4)
+	sw(10, 2, 0)
+	sw(6, 2, 4)
+	jmp("pop")
+	label("done_sort")
+	addi(10, 0, 1)
+	mov(11, 23)
+	addi(12, 0, 4+count*4)
+	addi(17, 0, 64)
+	emit(0x73)
+	addi(18, 18, -1)
+	br("round", 18, 0, 1)
+	addi(10, 0, 0)
+	addi(17, 0, 93)
+	emit(0x73)
+	for _, f := range fixes {
+		off := int32((marks[f.label] - f.at) * 4)
+		if f.jump {
+			code[f.at] = rvJ(off, 0)
+		} else {
+			code[f.at] = rvB(off, f.rs2, f.rs1, f.f3)
 		}
-		dir, clean, err := s9MakeDir(ctx, fmt.Sprintf("s87-stress-%d", iters))
+	}
+	return s87BuildELF32(code, data), bytes.Repeat(want, rounds)
+}
+func s87MakeStress(rounds int) func(CustomRunContext) CustomRunResult {
+	return func(ctx CustomRunContext) CustomRunResult {
+		dir, clean, err := s9MakeDir(ctx, fmt.Sprintf("s87-stress-%d", rounds))
 		if err != nil {
 			return CustomRunResult{Message: err.Error()}
 		}
 		defer clean()
-
-		// Tight 2-instruction loop running `iters` times (total ~2*iters instructions = 2M for iters=1M).
-		// t0 = iters (lui + addi), t1 = 0; loop: addi t1, t1, 1; blt t1, t0, loop; exit 0
-		hi := uint32((iters + 0x800) >> 12) << 12
-		lo := int32(iters) - int32(hi)
-		code := []uint32{
-			rvU(hi, 5, 0x37),        // lui t0, hi
-			rvI(lo, 5, 0, 5, 0x13),  // addi t0, t0, lo
-			rvI(0, 0, 0, 6, 0x13),   // addi t1, x0, 0
-			rvI(1, 6, 0, 6, 0x13),   // loop: addi t1, t1, 1
-			rvB(-4, 5, 6, 4),        // blt t1, t0, loop (-4)
-			rvI(0, 0, 0, 10, 0x13),  // addi a0, x0, 0
-			rvI(93, 0, 0, 17, 0x13), // addi a7, x0, 93
-			0x00000073,              // ecall
-		}
+		elf, want := s87CRCQuickSort(rounds)
 		elfPath := filepath.Join(dir, "bench.elf")
-		_ = s9WriteFile(elfPath, s87BuildELF32(code, nil))
-		o := s9RunCLI(ctx, dir, nil, 35*time.Second, "run", "--max-steps", "10000000", elfPath)
-		if o.ExitCode != 0 {
-			return s9Fail(fmt.Sprintf("stress run failed exit=%d", o.ExitCode), 1, o.PeakRSSBytes, o.Duration, o)
+		if err = s9WriteFile(elfPath, elf); err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		o := s9RunCLI(ctx, dir, nil, ctx.Timeout, "run", "--max-steps", "3000000", "--stats", elfPath)
+		var steps, exit int
+		ns, _ := fmt.Sscanf(string(o.Stderr), "steps=%d exit=%d", &steps, &exit)
+		if o.ExitCode != 0 || !bytes.Equal(o.Stdout, want) || ns != 2 || exit != 0 || steps < 190000*rounds || steps > 220000*rounds {
+			return s9Fail(fmt.Sprintf("CRC-32/QuickSort output or instruction count mismatch (%d bytes, %d instructions)", len(o.Stdout), steps), 1, o.PeakRSSBytes, o.Duration, o)
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}

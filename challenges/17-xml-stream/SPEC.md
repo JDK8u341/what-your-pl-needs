@@ -170,7 +170,8 @@ FUNCTION expand_entity(p: Parser, name: String, active_stack: Set<String>, out: 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stream_50mb` | 50 MB XML (~600,000 `<item><name>...</name></item>` elements) → `validate` & `query-path` | Exact counts/hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (true pull-streaming; kills DOM-loading parsers!) |
+| `stress_stream_50mb_validate` | 50 MB XML (~600,000 items) through validate | Exact counts/hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (true pull-streaming; kills DOM-loading parsers!) |
+| `stress_stream_50mb_query` | 50 MB XML (~600,000 items) through query-path | Exact counts/hash, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (true pull-streaming; kills DOM-loading parsers!) |
 | `stress_scaling_xml` | Streaming `validate` on `N=20,000` vs `10N=200,000` elements with attributes & namespaces | `ScalingRatio <= 25.0`, timeout `30s` | `DP-01`, `DP-06` |
 
 ---

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,52 +25,54 @@ func s55WSServer() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-02", "DP-08", "DP-09"},
 		Reuses:          []int{2, 21, 23, 24, 52},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "upgrade_echo_ping_pong_and_fragmentation",
-				Category:    "smoke",
-				Description: "Verify RFC 6455 upgrade hash, fragmented text message, interleaved PING/PONG, and clean 1000 close",
-				Timeout:     10 * time.Second,
-				CustomRun:   s55RunSmokeEchoAndFrag,
-			},
-			{
-				Name:        "room_fanout_and_isolation",
-				Category:    "conformance",
-				Description: "Isolate /room/<NAME> broadcasts and drop slow/dead clients without blocking healthy peers",
-				Timeout:     10 * time.Second,
-				CustomRun:   s55RunRoomIsolation,
-			},
-			{
-				Name:        "autobahn_utf8_and_close_codes",
-				Category:    "adversarial",
-				Description: "Enforce 1007 on split invalid UTF-8, 1002 on unmasked client frame, 1009 on oversized frame, and reject plain HTTP",
-				Timeout:     10 * time.Second,
-				CustomRun:   s55RunAutobahnAdversarial,
-			},
-			{
-				Name:        "graceful_shutdown_1001",
-				Category:    "conformance",
-				Description: "Send Close(1001) to connected WebSocket peers on graceful stdin EOF shutdown",
-				Timeout:     10 * time.Second,
-				CustomRun:   s55RunGracefulShutdown1001,
-			},
-			{
-				Name:               "stress_ws_10_rooms_10k_frames",
-				Category:           "stress",
-				Description:        "10 rooms x 20 clients delivering 10k WebSocket frames without deadlock or RSS growth",
-				Timeout:            25 * time.Second,
-				MaxWorkingRSSBytes: 48 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 48 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s55RunStressScaled(5, 5, 50),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "upgrade_echo_ping_pong_and_fragmentation",
+					Category:    "smoke",
+					Description: "Verify RFC 6455 upgrade hash, fragmented text message, interleaved PING/PONG, and clean 1000 close",
+					Timeout:     10 * time.Second,
+					CustomRun:   s55RunSmokeEchoAndFrag,
 				},
-				CustomRun: s55RunStressScaled(10, 11, 100),
-			},
-		} },
+				{
+					Name:        "room_fanout_and_isolation",
+					Category:    "conformance",
+					Description: "Isolate /room/<NAME> broadcasts and drop slow/dead clients without blocking healthy peers",
+					Timeout:     10 * time.Second,
+					CustomRun:   s55RunRoomIsolation,
+				},
+				{
+					Name:        "autobahn_utf8_and_close_codes",
+					Category:    "adversarial",
+					Description: "Enforce 1007 on split invalid UTF-8, 1002 on unmasked client frame, 1009 on oversized frame, and reject plain HTTP",
+					Timeout:     10 * time.Second,
+					CustomRun:   s55RunAutobahnAdversarial,
+				},
+				{
+					Name:        "graceful_shutdown_1001",
+					Category:    "conformance",
+					Description: "Send Close(1001) to connected WebSocket peers on graceful stdin EOF shutdown",
+					Timeout:     10 * time.Second,
+					CustomRun:   s55RunGracefulShutdown1001,
+				},
+				{
+					Name:               "stress_ws_10_rooms_10k_frames",
+					Category:           "stress",
+					Description:        "10 rooms x 20 clients delivering 10k WebSocket frames without deadlock or RSS growth",
+					Timeout:            30 * time.Second,
+					MaxWorkingRSSBytes: 48 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 48 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s55RunStressScaled(1000),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s55RunStressScaled(10000),
+				},
+			}
+		},
 	}
 }
 
@@ -418,7 +419,7 @@ func s55RunGracefulShutdown1001(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "Close(1001) on graceful shutdown verified"}
 }
 
-func s55RunStressScaled(rooms, clientsPerRoom, msgsPerRoom int) func(CustomRunContext) CustomRunResult {
+func s55RunStressScaled(total int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
 		proc, err := ctx.StartManaged(ManagedProcSpec{
@@ -446,66 +447,111 @@ func s55RunStressScaled(rooms, clientsPerRoom, msgsPerRoom int) func(CustomRunCo
 			errMu.Unlock()
 		}
 
+		// Five paired rooms (ten clients), plus six independent echo clients.
+		// Half the data frames travel each route; periodic ping/pong is checked
+		// byte-for-byte separately from data acknowledgements.
 		var wg sync.WaitGroup
-		for r := 0; r < rooms; r++ {
-			roomName := fmt.Sprintf("r%d", r)
-			conns := make([]net.Conn, clientsPerRoom)
-			brs := make([]*bufio.Reader, clientsPerRoom)
-			for ci := 0; ci < clientsPerRoom; ci++ {
-				c, br, derr := s55DialWS(ctx, addr, "/room/"+roomName)
-				if derr != nil {
-					for j := 0; j < ci; j++ {
-						_ = conns[j].Close()
-					}
-					out := s6StopGracefully(proc, 2*time.Second)
-					return CustomRunResult{Passed: false, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: derr.Error()}
-				}
-				_ = c.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 20*time.Second)))
-				conns[ci] = c
-				brs[ci] = br
+		var conns []net.Conn
+		closeAll := func() {
+			for _, c := range conns {
+				_ = c.Close()
 			}
-			// Readers for all receiver clients in room (client 0 is sender, RoomHub excludes sender)
-			for ci := 1; ci < clientsPerRoom; ci++ {
-				wg.Add(1)
-				go func(c net.Conn, br *bufio.Reader) {
+		}
+		defer closeAll()
+		for wave := 0; wave < 2; wave++ {
+			for r := wave * 5; r < wave*5+5; r++ {
+				path := fmt.Sprintf("/room/r%d", r)
+				recv, br, e := s55DialWS(ctx, addr, path)
+				if e != nil {
+					closeAll()
+					_ = s6StopGracefully(proc, 2*time.Second)
+					return CustomRunResult{Message: e.Error()}
+				}
+				conns = append(conns, recv)
+				send, sbr, e := s55DialWS(ctx, addr, path)
+				if e != nil {
+					closeAll()
+					_ = s6StopGracefully(proc, 2*time.Second)
+					return CustomRunResult{Message: e.Error()}
+				}
+				conns = append(conns, send)
+				_ = recv.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 25*time.Second)))
+				_ = send.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 25*time.Second)))
+				wg.Add(2)
+				go func(room int) {
 					defer wg.Done()
-					defer c.Close()
-					for got := 0; got < msgsPerRoom; got++ {
-						f, ferr := s55ReadServerFrame(br)
-						if ferr != nil || f.Opcode != 0x1 || !strings.HasPrefix(string(f.Payload), "m:") {
-							setErr(fmt.Sprintf("read frame err=%v got=%d/%d", ferr, got, msgsPerRoom))
+					for i := 0; i < total/20; i++ {
+						f, e := s55ReadServerFrame(br)
+						if e != nil || f.Opcode != 1 || string(f.Payload) != fmt.Sprintf("room:%d:%d", room, i) {
+							setErr(fmt.Sprintf("room=%d msg=%d invalid ordered reply: %v", room, i, e))
 							return
 						}
 						delivered.Add(1)
 					}
-				}(conns[ci], brs[ci])
+				}(r)
+				go func(room int) {
+					defer wg.Done()
+					for i := 0; i < total/20; i++ {
+						if e := s55WriteClientFrame(send, true, 1, []byte(fmt.Sprintf("room:%d:%d", room, i)), true); e != nil {
+							setErr(e.Error())
+							return
+						}
+						if i%50 == 0 {
+							if e := s55Ping(send, sbr, room, i); e != nil {
+								setErr(e.Error())
+								return
+							}
+						}
+					}
+				}(r)
 			}
-			// Sender (client 0)
-			wg.Add(1)
-			go func(sender net.Conn, rn string) {
-				defer wg.Done()
-				defer sender.Close()
-				for m := 0; m < msgsPerRoom; m++ {
-					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
-						return
-					}
-					if werr := s55WriteClientFrame(sender, true, 0x1, []byte(fmt.Sprintf("m:%s:%d", rn, m)), true); werr != nil {
-						setErr(werr.Error())
-						return
-					}
+			for id := 0; id < 6; id++ {
+				c, br, e := s55DialWS(ctx, addr, "/echo")
+				if e != nil {
+					closeAll()
+					_ = s6StopGracefully(proc, 2*time.Second)
+					return CustomRunResult{Message: e.Error()}
 				}
-			}(conns[0], roomName)
+				conns = append(conns, c)
+				_ = c.SetDeadline(time.Now().Add(s6CtxRemaining(ctx, 25*time.Second)))
+				wg.Add(1)
+				go func(lane int) {
+					defer wg.Done()
+					for i := lane; i < total/4; i += 6 {
+						p := []byte(fmt.Sprintf("echo:%d", i))
+						if e := s55WriteClientFrame(c, true, 1, p, true); e != nil {
+							setErr(e.Error())
+							return
+						}
+						f, e := s55ReadServerFrame(br)
+						if e != nil || f.Opcode != 1 || string(f.Payload) != string(p) {
+							setErr(fmt.Sprintf("echo %d: wrong payload", i))
+							return
+						}
+						delivered.Add(1)
+						if i%50 == 0 {
+							if e := s55Ping(c, br, lane, i); e != nil {
+								setErr(e.Error())
+								return
+							}
+						}
+					}
+				}(id)
+			}
+			wg.Wait()
+			closeAll()
+			conns = nil
 		}
-		wg.Wait()
 		out := s6StopGracefully(proc, 4*time.Second)
-		wantDelivered := int64(rooms * (clientsPerRoom - 1) * msgsPerRoom)
+		closeAll()
+		wantDelivered := int64(total)
 		if firstErr != "" || delivered.Load() != wantDelivered || out.ExitCode != 0 {
 			return CustomRunResult{
 				Passed:          false,
 				Duration:        time.Since(start),
 				PeakRSSBytes:    out.PeakRSSBytes,
 				InvocationCount: 1,
-				Message:           fmt.Sprintf("delivered=%d/%d exit=%d err=%s", delivered.Load(), wantDelivered, out.ExitCode, firstErr),
+				Message:         fmt.Sprintf("delivered=%d/%d exit=%d err=%s", delivered.Load(), wantDelivered, out.ExitCode, firstErr),
 			}
 		}
 		return CustomRunResult{
@@ -513,7 +559,22 @@ func s55RunStressScaled(rooms, clientsPerRoom, msgsPerRoom int) func(CustomRunCo
 			Duration:        time.Since(start),
 			PeakRSSBytes:    out.PeakRSSBytes,
 			InvocationCount: 1,
-			Message:           fmt.Sprintf("%d rooms x %d clients delivered %d WS frames", rooms, clientsPerRoom, wantDelivered),
+			Message:         fmt.Sprintf("16 clients, %d ordered data frames and interleaved pings", wantDelivered),
 		}
 	}
+}
+
+func s55Ping(c net.Conn, br *bufio.Reader, lane, i int) error {
+	p := []byte(fmt.Sprintf("%d:%d", lane, i))
+	if e := s55WriteClientFrame(c, true, 9, p, true); e != nil {
+		return e
+	}
+	f, e := s55ReadServerFrame(br)
+	if e != nil {
+		return e
+	}
+	if f.Opcode != 10 || string(f.Payload) != string(p) {
+		return fmt.Errorf("wrong pong payload")
+	}
+	return nil
 }

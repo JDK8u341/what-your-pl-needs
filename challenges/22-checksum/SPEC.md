@@ -134,8 +134,9 @@ FUNCTION adler32_update(s1: u32, s2: u32, chunk: Bytes) -> (u32, u32):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stream_32mb` | 32 MiB binary stream through `crc32` AND `adler32` | Exact 32-bit checksum match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming $O(1)$ RAM) |
-| `stress_scaling` | $N = 2\text{ MiB}$ vs $10N = 20\text{ MiB}$ binary stream through `crc32c` | `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06` (verifies table-driven throughput & linear scaling) |
+| `stress_stream_32mb_crc32` | 32 MiB binary stream through crc32 | Exact 32-bit checksum match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming $O(1)$ RAM) |
+| `stress_stream_32mb_adler32` | 32 MiB binary stream through adler32 | Exact 32-bit checksum match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming $O(1)$ RAM) |
+| `stress_scaling_crc32c` | N=2 MiB vs 10N=20 MiB binary stream through crc32c | `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06` (verifies table-driven throughput & linear scaling) |
 
 ---
 

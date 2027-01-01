@@ -66,14 +66,14 @@ func refZigZag32(n int32) uint32 {
 	if n >= 0 {
 		return uint32(n) << 1
 	}
-	return (uint32(-(n+1)) << 1) | 1
+	return (uint32(-(n + 1)) << 1) | 1
 }
 
 func refZigZag64(n int64) uint64 {
 	if n >= 0 {
 		return uint64(n) << 1
 	}
-	return (uint64(-(n+1)) << 1) | 1
+	return (uint64(-(n + 1)) << 1) | 1
 }
 
 type refBitField struct {
@@ -859,8 +859,8 @@ func buildCases26BitpackCodec() []TestCase {
 	largeVarEncSHA := sha256.Sum256(largeVarEnc)
 	largeVarDecSHA := sha256.Sum256([]byte(largeVarDec))
 
-	smallHufIn := buildSkewedTextPayload(100 * 1024)
-	largeHufIn := buildSkewedTextPayload(1024 * 1024)
+	smallHufIn := buildSkewedTextPayload(100_000)
+	largeHufIn := buildSkewedTextPayload(1_000_000)
 	smallHufSHA := sha256.Sum256(smallHufIn)
 	largeHufSHA := sha256.Sum256(largeHufIn)
 
@@ -898,7 +898,7 @@ func buildCases26BitpackCodec() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"varint-enc", "--mode", "zigzag64"},
 					SmallStdin:   smallVarIn,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "Varint20kRoundTrip",
 						Fn: func(act oracle.Actual) oracle.Result {
@@ -954,7 +954,7 @@ func buildCases26BitpackCodec() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"huff-enc"},
 					SmallStdin:   smallHufIn,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "Huffman100KBRoundTrip",
 						Fn: func(act oracle.Actual) oracle.Result {

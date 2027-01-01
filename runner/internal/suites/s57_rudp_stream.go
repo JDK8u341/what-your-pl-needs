@@ -22,45 +22,47 @@ func s57RUDPStream() ChallengeSuite {
 		HarnessMode:     "net-protocol",
 		DesignPressures: []string{"DP-08", "DP-09", "DP-10"},
 		Reuses:          []int{20, 22, 24, 51},
-		Cases: func() []TestCase { return []TestCase{
-			{
-				Name:        "clean_connect_echo_and_close",
-				Category:    "smoke",
-				Description: "Complete 3-way SYN handshake, 64 KB reliable echo, and clean FIN teardown",
-				Timeout:     10 * time.Second,
-				CustomRun:   s57RunCleanEcho,
-			},
-			{
-				Name:        "lossy_chaos_proxy_8_sessions_256kb",
-				Category:    "conformance",
-				Description: "Transfer 8 concurrent sessions (256 KB) through 15% drop + 10% dup + 10% reorder proxy",
-				Timeout:     35 * time.Second,
-				CustomRun:   s57RunChaos8Sessions,
-			},
-			{
-				Name:        "corrupt_crc_and_silent_peer_expiry",
-				Category:    "adversarial",
-				Description: "Drop corrupted-CRC packets silently and expire silent half-open peers cleanly",
-				Timeout:     10 * time.Second,
-				CustomRun:   s57RunAdversarial,
-			},
-			{
-				Name:               "stress_chaos_1mb_multi_session",
-				Category:           "stress",
-				Description:        "Transfer 1 MB across 8 sessions under 10% packet loss with wire amplification <= 2.5x",
-				Timeout:            30 * time.Second,
-				MaxWorkingRSSBytes: 40 * mib64,
-				Stress: &StressSpec{
-					MaxWorkingRSSBytes: 40 * mib64,
-					Scaling: &ScalingSpec{
-						MaxRatio:        25.0,
-						SmallCustomRun:  s57RunStressScaled(4, 25*1024),
-						MinBaseDuration: 30 * time.Millisecond,
-					},
+		Cases: func() []TestCase {
+			return []TestCase{
+				{
+					Name:        "clean_connect_echo_and_close",
+					Category:    "smoke",
+					Description: "Complete 3-way SYN handshake, 64 KB reliable echo, and clean FIN teardown",
+					Timeout:     10 * time.Second,
+					CustomRun:   s57RunCleanEcho,
 				},
-				CustomRun: s57RunStressScaled(8, 128*1024),
-			},
-		} },
+				{
+					Name:        "lossy_chaos_proxy_8_sessions_256kb",
+					Category:    "conformance",
+					Description: "Transfer 8 concurrent sessions (256 KB) through 15% drop + 10% dup + 10% reorder proxy",
+					Timeout:     35 * time.Second,
+					CustomRun:   s57RunChaos8Sessions,
+				},
+				{
+					Name:        "corrupt_crc_and_silent_peer_expiry",
+					Category:    "adversarial",
+					Description: "Drop corrupted-CRC packets silently and expire silent half-open peers cleanly",
+					Timeout:     10 * time.Second,
+					CustomRun:   s57RunAdversarial,
+				},
+				{
+					Name:               "stress_chaos_1mb_multi_session",
+					Category:           "stress",
+					Description:        "Transfer 1 MB across 8 sessions under 10% packet loss with wire amplification <= 2.5x",
+					Timeout:            45 * time.Second,
+					MaxWorkingRSSBytes: 40 * mib64,
+					Stress: &StressSpec{
+						MaxWorkingRSSBytes: 40 * mib64,
+						Scaling: &ScalingSpec{
+							MaxRatio:        25.0,
+							SmallCustomRun:  s57RunStressScaled(8, 12800),
+							MinBaseDuration: 30 * time.Millisecond,
+						},
+					},
+					CustomRun: s57RunStressScaled(8, 128*1024),
+				},
+			}
+		},
 	}
 }
 
@@ -319,8 +321,8 @@ func s57RunStressScaled(sessions, perSessionBytes int) func(CustomRunContext) Cu
 			TargetAddr:  addr,
 			Seed:        5703,
 			DropRate:    0.10,
-			DupRate:     0.05,
-			ReorderRate: 0.05,
+			DupRate:     0.10,
+			ReorderRate: 0.15,
 			MinJitter:   1 * time.Millisecond,
 			MaxJitter:   8 * time.Millisecond,
 		})
@@ -361,7 +363,7 @@ func s57RunStressScaled(sessions, perSessionBytes int) func(CustomRunContext) Cu
 			Duration:        time.Since(start),
 			PeakRSSBytes:    peak,
 			InvocationCount: 2,
-			Message:           fmt.Sprintf("%d sessions (%d bytes) under 10%% loss: wireAmp=%.2fx retrans=%d", sessions, totalWant, wireAmp, tr.Retrans),
+			Message:         fmt.Sprintf("%d sessions (%d bytes) under 10%% loss: wireAmp=%.2fx retrans=%d", sessions, totalWant, wireAmp, tr.Retrans),
 		}
 	}
 }

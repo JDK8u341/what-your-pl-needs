@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"strconv"
 	"time"
 
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/oracle"
@@ -34,16 +33,7 @@ func buildCases02UTF8Check() []TestCase {
 		return oracle.AllOf{
 			Oracles: []oracle.Oracle{
 				oracle.ExactBytes{Expected: wantStdout, WantExit: wantExit},
-				oracle.StderrKV{
-					Expected: map[string]string{
-						"bytes":   strconv.Itoa(wantBytes),
-						"chars":   strconv.Itoa(wantChars),
-						"lines":   strconv.Itoa(wantLines),
-						"invalid": strconv.Itoa(wantInvalid),
-					},
-					WantExit:  wantExit,
-					ExactKeys: true,
-				},
+				utf8MetricsOracle(wantBytes, wantChars, wantLines, wantInvalid, wantExit),
 			},
 		}
 	}
@@ -53,14 +43,14 @@ func buildCases02UTF8Check() []TestCase {
 
 	// Conformance: exact min/max scalar boundaries of Table 3-7
 	boundaries := []byte{
-		0x00,                   // U+0000
-		0x7F,                   // U+007F
-		0xC2, 0x80,             // U+0080
-		0xDF, 0xBF,             // U+07FF
-		0xE0, 0xA0, 0x80,       // U+0800
-		0xED, 0x9F, 0xBF,       // U+D7FF
-		0xEE, 0x80, 0x80,       // U+E000
-		0xEF, 0xBF, 0xBF,       // U+FFFF
+		0x00,       // U+0000
+		0x7F,       // U+007F
+		0xC2, 0x80, // U+0080
+		0xDF, 0xBF, // U+07FF
+		0xE0, 0xA0, 0x80, // U+0800
+		0xED, 0x9F, 0xBF, // U+D7FF
+		0xEE, 0x80, 0x80, // U+E000
+		0xEF, 0xBF, 0xBF, // U+FFFF
 		0xF0, 0x90, 0x80, 0x80, // U+10000
 		0xF4, 0x8F, 0xBF, 0xBF, // U+10FFFF
 	} // 26 bytes, 10 chars, 0 lines, 0 invalid
@@ -155,10 +145,10 @@ func buildCases02UTF8Check() []TestCase {
 	// Total output block = 21 + 4 + 6 + 37 = 68 bytes (chars=54, lines=1, invalid=3)
 	inBlock := make([]byte, 0, 64)
 	inBlock = append(inBlock, []byte("hello-\u00e9-\u6c49\u5b57-\U0001F680-")...) // 21 bytes
-	inBlock = append(inBlock, 0xF0, 0x90, 0x80, 'A')                                // 4 bytes
-	inBlock = append(inBlock, 0xC0, 0xAF)                                           // 2 bytes
-	inBlock = append(inBlock, bytes.Repeat([]byte{'z'}, 36)...)                     // 36 bytes
-	inBlock = append(inBlock, '\n')                                                 // 1 byte
+	inBlock = append(inBlock, 0xF0, 0x90, 0x80, 'A')                              // 4 bytes
+	inBlock = append(inBlock, 0xC0, 0xAF)                                         // 2 bytes
+	inBlock = append(inBlock, bytes.Repeat([]byte{'z'}, 36)...)                   // 36 bytes
+	inBlock = append(inBlock, '\n')                                               // 1 byte
 
 	outBlock := make([]byte, 0, 68)
 	outBlock = append(outBlock, []byte("hello-\u00e9-\u6c49\u5b57-\U0001F680-")...)
@@ -199,16 +189,7 @@ func buildCases02UTF8Check() []TestCase {
 		}
 	}
 	blocksStderrOracle := func(count int) oracle.Oracle {
-		return oracle.StderrKV{
-			Expected: map[string]string{
-				"bytes":   strconv.Itoa(count * len(inBlock)),
-				"chars":   strconv.Itoa(count * 54),
-				"lines":   strconv.Itoa(count),
-				"invalid": strconv.Itoa(count * 3),
-			},
-			WantExit:  1,
-			ExactKeys: true,
-		}
+		return utf8MetricsOracle(count*len(inBlock), count*54, count, count*3, 1)
 	}
 
 	const (
@@ -298,4 +279,11 @@ func buildCases02UTF8Check() []TestCase {
 			},
 		},
 	}
+}
+
+func utf8MetricsOracle(bytesN, chars, lines, invalid, exit int) oracle.Oracle {
+	want := fmt.Sprintf("bytes=%d chars=%d lines=%d invalid=%d\n", bytesN, chars, lines, invalid)
+	return oracle.CustomFunc{Label: "ExactUTF8Metrics", Fn: func(a oracle.Actual) oracle.Result {
+		return oracle.Result{Passed: a.ExitCode == exit && string(a.Stderr) == want, Expected: want, Actual: string(a.Stderr), Message: "expected exactly one ordered ASCII metrics line"}
+	}}
 }

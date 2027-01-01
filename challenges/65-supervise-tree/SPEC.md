@@ -119,7 +119,7 @@ FUNCTION stop_node(node):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_tree_1k_flood_and_restarts` | 3-level tree of 25 workers (`inproc` + `subproc`), `N = 200` vs `10N = 2,000` mixed `ECHO`/`FLOOD`/`CRASH` RPCs across `one_for_one` & `rest_for_one` | Zero daemon crashes, zero zombie/orphan processes, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `45s` | `DP-07`, `DP-09`, `DP-13` |
+| `stress_high_frequency_crash_storms` | 3-level tree of 25 workers (`inproc` + `subproc`), `N = 200` vs `10N = 2,000` mixed `ECHO`/`FLOOD`/`CRASH` RPCs across `one_for_one` & `rest_for_one` | Zero daemon crashes, zero zombie/orphan processes, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `45s` | `DP-07`, `DP-09`, `DP-13` |
 
 ---
 

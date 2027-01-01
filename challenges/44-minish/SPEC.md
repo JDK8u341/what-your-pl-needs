@@ -121,13 +121,13 @@ FUNCTION exec_pipeline(stages: Array<SimpleCmd>, shell_state: &ShellState) -> in
 | `smoke` | `quoting_vars_and_builtins` | Single vs double quotes, backslash escapes, `export`, `$VAR`/`${VAR}`, `cd`/`pwd`, `&&`/`||`/`;`, and `$?` propagation | `ExactBytes` |
 | `conformance` | `redirections_order_and_globs` | `<`, `>`, `>>`, `2>`, `> out 2>&1` vs `2>&1 > out`, unquoted glob expansion (sorted ASC) vs quoted literal `*` and unmatched literal glob | `ExactBytes` |
 | `conformance` | `three_stage_pipeline_and_subshell_isolation` | `cmd1 \| cmd2 \| cmd3` data transformation + verifying `cd`/`export` inside a pipeline stage does NOT mutate parent shell state | `ExactBytes` |
-| `adversarial` | `broken_pipe_early_exit` | High-volume upstream producer (generating > 5 MB) piped into an early-exit consumer (`#04 head -n 5`): pipeline completes promptly with zero hang, zero zombie processes, and `minish` itself survives `SIGPIPE` | `AllOf` (`ExitCode(0)` + `ExactBytes`) |
+| `adversarial` | `broken_pipe_early_exit` | High-volume upstream producer (generating > 5 MB) piped into an early-exit consumer (`#04 head -n 5`): pipeline completes promptly and `minish` survives the broken pipe. The portable oracle checks completion and exact stdout, not an OS-wide zombie count | `AllOf` (`ExitCode(0)` + `ExactBytes`) |
 | `adversarial` | `syntax_and_missing_cmd_errors` | Unterminated quote → exit `2`; missing redirect target → exit `1`; nonexistent command → exit `127` + `$? == 127` | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_5stage_5mb_pipeline` | 5-stage pipeline streaming `N=512 KB` vs `10N=5 MB` payload through byte-transforming child processes | Exact SHA-256 of final output, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-07`, `DP-08` |
+| `stress_5stage_5mb_pipeline` | 5-stage pipeline streaming `N=512 KiB` vs `10N=5 MiB` payload through byte-transforming child processes | Exact SHA-256 of final output, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-07`, `DP-08` |
 
 ---
 
