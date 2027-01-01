@@ -282,6 +282,7 @@ func TestSnapshotPinProtectsVersionAnchor(t *testing.T) {
 	c.mu.Lock()
 	c.safeReadTS = 3
 	unpin := c.pinReadLocked(3)
+	unpinSecond := c.pinReadLocked(3)
 	c.safeReadTS = 8
 	if h := c.oldestReadLocked(); h != 3 {
 		c.mu.Unlock()
@@ -297,6 +298,13 @@ func TestSnapshotPinProtectsVersionAnchor(t *testing.T) {
 	}
 
 	unpin()
+	c.mu.Lock()
+	if h := c.oldestReadLocked(); h != 3 {
+		c.mu.Unlock()
+		t.Fatalf("second reader at the same timestamp lost its pin: horizon=%d", h)
+	}
+	c.mu.Unlock()
+	unpinSecond()
 	c.mu.Lock()
 	h := c.oldestReadLocked()
 	c.mu.Unlock()
