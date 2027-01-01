@@ -48,7 +48,7 @@ func TestStage10SuitesStructuralIntegrity(t *testing.T) {
 
 func TestStage10NegativeRejectionRegressions(t *testing.T) {
 	// 1. Overlong LEB128 in Wasm binary section length rejected by pure-Go validator
-	overlong := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x81, 0x00, 0x00}
+	overlong := []byte{0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x81, 0x80, 0x80, 0x80, 0x80, 0x00, 0x00}
 	if err := s93ValidateWasmBinary(overlong); err == nil {
 		t.Fatalf("s93ValidateWasmBinary failed to reject overlong LEB128")
 	}

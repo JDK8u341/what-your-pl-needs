@@ -110,6 +110,8 @@ FUNCTION wasm_gc_alloc(req_bytes: u32, tag: u32, ptr_cnt: u32) -> u32:
 
 ---
 
+Oracle coverage: The zero-dependency runner always checks the generated artifact’s section framing, memory limits, exported numeric `main : () -> i64`, and the candidate CLI result. When Node.js is available it additionally instantiates the emitted bytes in that independent Wasm engine and checks the exact return value. Without Node.js the result explicitly reports that the artifact was not independently executed. The oracle’s memory is not charged to the candidate.
+
 ## 6. Stdlib Reuse Contract (`minimlcc`)
 
 Export from `minimlcc` for `#94–#100`:
