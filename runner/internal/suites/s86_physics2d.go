@@ -71,6 +71,26 @@ func s86Physics2d() ChallengeSuite {
 	}
 }
 
+func s86Pair(v any) (float64, float64, bool) {
+	a, ok := v.([]any)
+	if !ok || len(a) != 2 {
+		return 0, 0, false
+	}
+	x, k := s9ToFloat(a[0])
+	y, l := s9ToFloat(a[1])
+	return x, y, k && l && !math.IsNaN(x) && !math.IsNaN(y) && !math.IsInf(x, 0) && !math.IsInf(y, 0)
+}
+func s86BodyPos(m map[string]any, id int) (float64, float64, bool) {
+	bs, _ := m["bodies"].([]any)
+	for _, v := range bs {
+		b, _ := v.(map[string]any)
+		num, ok := s9ToFloat(b["id"])
+		if ok && num == float64(id) {
+			return s86Pair(b["pos"])
+		}
+	}
+	return 0, 0, false
+}
 func s86RunSmoke(ctx CustomRunContext) CustomRunResult {
 	start := time.Now()
 	dir, clean, err := s9MakeDir(ctx, "s86-smoke")
@@ -98,11 +118,9 @@ func s86RunSmoke(ctx CustomRunContext) CustomRunResult {
 	if err != nil {
 		return s9Fail(err.Error(), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
-	ke, _ := s9ToFloat(m["total_ke"])
-	momArr, _ := m["total_momentum"].([]any)
-	px, _ := s9ToFloat(momArr[0])
-	py, _ := s9ToFloat(momArr[1])
-	if math.Abs(ke-2.5) > 1e-3 || math.Abs(px-1.0) > 1e-3 || math.Abs(py) > 1e-3 {
+	ke, validKE := s9ToFloat(m["total_ke"])
+	px, py, validP := s86Pair(m["total_momentum"])
+	if !validKE || !validP || math.Abs(ke-2.5) > 1e-3 || math.Abs(px-1.0) > 1e-3 || math.Abs(py) > 1e-3 {
 		return s9Fail(fmt.Sprintf("conservation failed: ke=%g mom=(%g,%g)", ke, px, py), 1, o.PeakRSSBytes, time.Since(start), o)
 	}
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
@@ -135,13 +153,10 @@ func s86RunStackAndRamp(ctx CustomRunContext) CustomRunResult {
 	if err != nil {
 		return s9Fail(err.Error(), 1, o1.PeakRSSBytes, time.Since(start), o1)
 	}
-	ke, _ := s9ToFloat(m["total_ke"])
-	bodies, _ := m["bodies"].([]any)
-	b1 := bodies[1].(map[string]any)["pos"].([]any)
-	b10 := bodies[10].(map[string]any)["pos"].([]any)
-	botY, _ := s9ToFloat(b1[1])
-	topX, _ := s9ToFloat(b10[0])
-	if botY < 0.48 || math.Abs(topX) > 0.1 || ke > 0.15 {
+	ke, validKE := s9ToFloat(m["total_ke"])
+	_, botY, botOK := s86BodyPos(m, 1)
+	topX, _, topOK := s86BodyPos(m, 10)
+	if !validKE || !botOK || !topOK || botY < 0.48 || math.Abs(topX) > 0.1 || ke > 0.15 {
 		return s9Fail(fmt.Sprintf("10-box stack unstable: botY=%g topX=%g ke=%g", botY, topX, ke), 1, o1.PeakRSSBytes, time.Since(start), o1)
 	}
 
@@ -169,8 +184,11 @@ func s86RunStackAndRamp(ctx CustomRunContext) CustomRunResult {
 	}
 	m2, _ := s9ParseJSONObject(o2.Stdout)
 	m3, _ := s9ParseJSONObject(o3.Stdout)
-	xStatic, _ := s9ToFloat(m2["bodies"].([]any)[1].(map[string]any)["pos"].([]any)[0])
-	xSlide, _ := s9ToFloat(m3["bodies"].([]any)[1].(map[string]any)["pos"].([]any)[0])
+	xStatic, _, staticOK := s86BodyPos(m2, 1)
+	xSlide, _, slideOK := s86BodyPos(m3, 1)
+	if !staticOK || !slideOK {
+		return s9Fail("missing ramp body state", 3, peak, time.Since(start), o3)
+	}
 	if math.Abs(xStatic) > 0.35 || xSlide <= math.Abs(xStatic)+0.5 {
 		return s9Fail(fmt.Sprintf("Coulomb ramp friction mismatch: staticX=%g slideX=%g", xStatic, xSlide), 3, peak, time.Since(start), o3)
 	}
@@ -261,11 +279,22 @@ func s86MakeStress(numBodies int) func(CustomRunContext) CustomRunResult {
 
 		var sb strings.Builder
 		sb.WriteString(`{"gravity":[0,-9.81],"dt":0.0166666667,"steps":60,"velocity_iters":6,"position_iters":2,"bodies":[`)
-		sb.WriteString(`{"id":0,"type":"static","shape":"box","w":200,"h":2,"pos":[0,-1]}`)
+
+		sb.WriteString(`{"id":0,"type":"static","shape":"box","w":68,"h":2,"pos":[0,-1]}`)
 		for i := 1; i <= numBodies; i++ {
-			x := float64(i%50)*1.3 - 32.0
-			y := float64(i/50)*1.3 + 1.0
-			fmt.Fprintf(&sb, `,{"id":%d,"type":"dynamic","shape":"circle","r":0.4,"mass":1,"pos":[%g,%g]}`, i, x, y)
+			x := float64((i-1)%50)*1.3 - 32
+			y := float64((i-1)/50)*1.3 + 1
+			if i == numBodies {
+				x, y = 33, 44.5
+			} // isolated free-fall probe: never contacts another body
+			shape := `"shape":"circle","r":0.4`
+			if i%2 == 0 {
+				shape = `"shape":"polygon","vertices":[[-0.35,-0.35],[0.35,-0.35],[0.35,0.35],[-0.35,0.35]]`
+			}
+			fmt.Fprintf(&sb, `,{"id":%d,"type":"dynamic",%s,"mass":1,"pos":[%g,%g]}`, i, shape, x, y)
+		}
+		for j, wall := range []string{`"w":2,"h":48,"pos":[-35,22]`, `"w":2,"h":48,"pos":[35,22]`, `"w":68,"h":2,"pos":[0,47]`} {
+			fmt.Fprintf(&sb, `,{"id":%d,"type":"static","shape":"box",%s}`, numBodies+1+j, wall)
 		}
 		sb.WriteString(`]}`)
 		scPath := filepath.Join(dir, "arena.json")
@@ -282,6 +311,39 @@ func s86MakeStress(numBodies int) func(CustomRunContext) CustomRunResult {
 		ke, ok := s9ToFloat(m["total_ke"])
 		if !ok || math.IsNaN(ke) || math.IsInf(ke, 0) {
 			return s9Fail("NaN/Inf total_ke in physics stress output", 1, o.PeakRSSBytes, o.Duration, o)
+		}
+
+		bs, _ := m["bodies"].([]any)
+		if len(bs) != numBodies+4 {
+			return s9Fail(fmt.Sprintf("wrong body count %d, want %d", len(bs), numBodies+4), 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		steps, sok := s9ToFloat(m["steps"])
+		if !sok || steps != 60 {
+			return s9Fail("wrong simulated step count", 1, o.PeakRSSBytes, o.Duration, o)
+		}
+		// Output IDs are sorted by the wire contract. Check each position and
+		// velocity, not just KE (a missing final state is not zero energy).
+		for i, v := range bs {
+			b, _ := v.(map[string]any)
+			id, ok := s9ToFloat(b["id"])
+			x, y, pos := s86Pair(b["pos"])
+			_, _, vel := s86Pair(b["vel"])
+			ang, aa := s9ToFloat(b["angle"])
+			w, ww := s9ToFloat(b["ang_vel"])
+			if !ok || id != float64(i) || !pos || !vel || !aa || !ww || math.IsNaN(ang) || math.IsNaN(w) || math.IsInf(ang, 0) || math.IsInf(w, 0) {
+				return s9Fail(fmt.Sprintf("invalid state/ID for body %d", i), 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			if i == numBodies && (math.Abs(x-33) > .05 || math.Abs(y-(44.5-9.81/2)) > .15) {
+				return s9Fail(fmt.Sprintf("free-fall body ended at (%g,%g)", x, y), 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			// Interior wall faces x=±34, y=0..46; allow 0.05 units contact slop.
+			extent := .4
+			if i%2 == 0 {
+				extent = .35 * (math.Abs(math.Cos(ang)) + math.Abs(math.Sin(ang)))
+			}
+			if i >= 1 && i <= numBodies && (x-extent < -34.05 || x+extent > 34.05 || y-extent < -0.05 || y+extent > 46.05) {
+				return s9Fail(fmt.Sprintf("escaped arena: body %d at (%g,%g)", i, x, y), 1, o.PeakRSSBytes, o.Duration, o)
+			}
 		}
 		return CustomRunResult{Passed: true, Duration: o.Duration, PeakRSSBytes: o.PeakRSSBytes, InvocationCount: 1}
 	}
