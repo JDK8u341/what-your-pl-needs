@@ -69,6 +69,8 @@ func TestPublishedStressBoundsAll100(t *testing.T) {
 						t.Fatal(e)
 					}
 					wantRSS = n << 20
+				} else if strings.Contains(r, "M_base +") {
+					t.Errorf("%s: unparseable published RSS threshold", tc.Name)
 				}
 				if tc.EffectiveMaxWorkingRSSBytes() != wantRSS {
 					t.Errorf("%s: RSS=%d want=%d", tc.Name, tc.EffectiveMaxWorkingRSSBytes(), wantRSS)
@@ -97,7 +99,11 @@ func TestPublishedStressBoundsAll100(t *testing.T) {
 					}
 					if scaling == nil || scaling.MaxRatio != f {
 						t.Errorf("%s: ratio not %g", tc.Name, f)
+					} else if scaling.SmallTimeout != 0 && scaling.SmallTimeout != tc.Timeout {
+						t.Errorf("%s: small leg timeout %s differs from published %s", tc.Name, scaling.SmallTimeout, tc.Timeout)
 					}
+				} else if strings.Contains(r, "ScalingRatio") {
+					t.Errorf("%s: unparseable published scaling threshold", tc.Name)
 				} else if scaling != nil {
 					t.Errorf("%s: undocumented scaling limit", tc.Name)
 				}
