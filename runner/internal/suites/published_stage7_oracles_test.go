@@ -48,3 +48,23 @@ func TestPublishedS67IdenticalButWrongStateRejected(t *testing.T) {
 		t.Fatal("wrong OR-Set accepted")
 	}
 }
+
+func TestPublishedPeerProbeDoesNotRequireClientReplyID(t *testing.T) {
+	p := &s7PeerProbe{from: "n0", to: "n1", typ: "request_vote_resp", reply: make(chan s7MaelstromMsg, 1)}
+	cl := &s7Cluster{peerProbe: p}
+	cl.routeMessage(s7MaelstromMsg{Src: "n2", Dest: "n1", Body: map[string]any{"type": "request_vote_resp"}})
+	select {
+	case <-p.reply:
+		t.Fatal("captured response from unrelated peer")
+	default:
+	}
+	cl.routeMessage(s7MaelstromMsg{Src: "n0", Dest: "n1", Body: map[string]any{"type": "request_vote_resp", "term": 3, "vote_granted": false}})
+	select {
+	case r := <-p.reply:
+		if r.Body["vote_granted"] != false {
+			t.Fatal("wrong reply")
+		}
+	default:
+		t.Fatal("lost legitimate peer reply without client correlation id")
+	}
+}
