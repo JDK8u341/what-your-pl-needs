@@ -29,14 +29,17 @@ func s99Build1000ShuffledSpans(traceID string) []byte {
 	// Missing parent "0000000000000002" -> orphan!
 	spans = append(spans, spanObj{TraceID: traceID, SpanID: "0000000000000004", ParentSpanID: "0000000000000002", Service: "sql", Name: "orphan", StartUs: 200_000, EndUs: 500_000})
 	for i := 5; i <= 1001; i++ {
-		pid := "0000000000000003"
-		if i > 20 {
-			pid = fmt.Sprintf("%016x", 5+(i%15))
+		pid := "0000000000000005"
+		begin, end := int64(200_000), int64(201_000+i)
+		if i == 5 {
+			pid = "0000000000000003"
+			begin = 120_000
+			end = 900_000
 		}
 		spans = append(spans, spanObj{
 			TraceID: traceID, SpanID: fmt.Sprintf("%016x", i), ParentSpanID: pid,
 			Service: services[i%len(services)], Name: "op",
-			StartUs: int64(110_000 + (i%50)*1000), EndUs: int64(110_000 + (i%50)*1000 + 500),
+			StartUs: begin, EndUs: end,
 		})
 	}
 	rng := s7NewSplitMix64(99)
@@ -89,17 +92,17 @@ func s99MakeStress(numSeries int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Message: e.Error()}
 		}
 		traceID := "4bf92f3577b34da6a3ce929d0e0e4799"
-		stT, _, perr := s98DoAuthRequest(cl, "POST", base+"/api/v1/traces/ingest", "", string(s99Build1000ShuffledSpans(traceID)))
-		if perr != nil || stT != 200 {
+		fixture := s99Build1000ShuffledSpans(traceID)
+		perr := s99IngestBatches(cl, base, fixture)
+		if perr != nil {
 			_ = proc.Kill()
-			return CustomRunResult{Message: fmt.Sprintf("trace ingest failed st=%d err=%v", stT, perr)}
+			return CustomRunResult{Message: fmt.Sprintf("trace ingest failed: %v", perr)}
 		}
 		stG, bG, _ := s98DoAuthRequest(cl, "GET", base+"/api/v1/traces/"+traceID, "", "")
-		obj, _ := s8ParseJSONObject(bG)
-		cp, _ := s8ToFloat(obj["critical_path_us"])
 		out := s7StopGracefully(proc, 5*time.Second)
-		if stG != 200 || int64(cp) != 1_000_000 || out.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("trace check st=%d cp=%.0f exit=%d", stG, cp, out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
+		checkErr := s99CheckTrace(fixture, bG, traceID)
+		if stG != 200 || checkErr != nil || out.ExitCode != 0 {
+			return s8Fail(fmt.Sprintf("trace st=%d err=%v exit=%d", stG, checkErr, out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 	}
@@ -199,18 +202,15 @@ req_dur_bucket{le="+Inf"} 250 1700000020000
 				cl := &http.Client{Timeout: 5 * time.Second}
 				traceID := "4bf92f3577b34da6a3ce929d0e0e4736"
 
-				st, _, _ := s98DoAuthRequest(cl, "POST", base+"/api/v1/traces/ingest", "", string(s99Build1000ShuffledSpans(traceID)))
+				fixture := s99Build1000ShuffledSpans(traceID)
+				ingErr := s99IngestBatches(cl, base, fixture)
 				stG, bG, _ := s98DoAuthRequest(cl, "GET", base+"/api/v1/traces/"+traceID, "", "")
 				out := s7StopGracefully(proc, 5*time.Second)
-				if st != 200 || stG != 200 || out.ExitCode != 0 {
-					return s8Fail(fmt.Sprintf("trace query failed st=%d stG=%d exit=%d", st, stG, out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
+				if ingErr != nil || stG != 200 || out.ExitCode != 0 {
+					return s8Fail(fmt.Sprintf("trace query failed err=%v stG=%d exit=%d", ingErr, stG, out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
 				}
-				obj, _ := s8ParseJSONObject(bG)
-				sc, _ := s8ToFloat(obj["span_count"])
-				cp, _ := s8ToFloat(obj["critical_path_us"])
-				orphs, _ := obj["orphans"].([]any)
-				if int(sc) != 1000 || int64(cp) != 1_000_000 || len(orphs) != 1 {
-					return s8Fail(fmt.Sprintf("trace mismatch span_count=%.0f cp=%.0f orphans=%d", sc, cp, len(orphs)), 1, out.PeakRSSBytes, out.Duration, out)
+				if e := s99CheckTrace(fixture, bG, traceID); e != nil {
+					return s8Fail(e.Error(), 1, out.PeakRSSBytes, out.Duration, out)
 				}
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 			},
@@ -358,6 +358,99 @@ func s99CheckCardinality(cl *http.Client, base string, cap, offered int) error {
 	// Implementations may allocate one explicit overflow sentinel.
 	if s.Count == nil || *s.Count < cap || *s.Count > cap+1 || s.Dropped == nil || *s.Dropped < offered-cap {
 		return fmt.Errorf("cap %d on %d unique series not enforced: %s", cap, offered, body)
+	}
+	return nil
+}
+
+// Send the shuffled spans in independent requests so late parents must be linked
+// to previously ingested children rather than sorted within a single batch.
+func s99IngestBatches(cl *http.Client, base string, fixture []byte) error {
+	var raw struct {
+		Spans []json.RawMessage `json:"spans"`
+	}
+	if e := json.Unmarshal(fixture, &raw); e != nil {
+		return e
+	}
+	for i := 0; i < len(raw.Spans); i += 100 {
+		b, e := json.Marshal(map[string]any{"spans": raw.Spans[i : i+100]})
+		if e != nil {
+			return e
+		}
+		st, r, e := s98DoAuthRequest(cl, "POST", base+"/api/v1/traces/ingest", "", string(b))
+		o, _ := s8ParseJSONObject(r)
+		n, ok := s7ToInt64(o["ingested"])
+		if e != nil || st != 200 || !ok || n != 100 {
+			return fmt.Errorf("ingest batch %d status=%d count=%v err=%v", i, st, o, e)
+		}
+	}
+	return nil
+}
+
+// Verify all 1,000 exact spans and their parent relationships independently of
+// SUT tree order. The fixture has one unique longest dependency chain.
+func s99CheckTrace(fixture, result []byte, traceID string) error {
+	type span struct {
+		TraceID  string `json:"trace_id"`
+		ID       string `json:"span_id"`
+		Parent   string `json:"parent_span_id"`
+		Service  string `json:"service"`
+		Name     string `json:"name"`
+		Start    int64  `json:"start_us"`
+		End      int64  `json:"end_us"`
+		Orphan   bool   `json:"orphan"`
+		Children []span `json:"children"`
+	}
+	var input struct {
+		Spans []span `json:"spans"`
+	}
+	if e := json.Unmarshal(fixture, &input); e != nil {
+		return e
+	}
+	var out struct {
+		TraceID string   `json:"trace_id"`
+		Count   int      `json:"span_count"`
+		CP      int64    `json:"critical_path_us"`
+		Path    []string `json:"critical_path_span_ids"`
+		Roots   []span   `json:"roots"`
+		Orphans []span   `json:"orphans"`
+	}
+	if e := json.Unmarshal(result, &out); e != nil {
+		return e
+	}
+	want := map[string]span{}
+	for _, s := range input.Spans {
+		want[s.ID] = s
+	}
+	seen := map[string]bool{}
+	var verify func(span, string, bool) error
+	verify = func(g span, parent string, orphan bool) error {
+		w, ok := want[g.ID]
+		if !ok || seen[g.ID] || g.Parent != w.Parent || (!orphan && g.Parent != parent) || orphan != (g.ID == "0000000000000004") || g.Orphan != orphan || g.TraceID != traceID || g.Service != w.Service || g.Name != w.Name || g.Start != w.Start || g.End != w.End {
+			return fmt.Errorf("invalid span or causal tree link %s parent=%s", g.ID, parent)
+		}
+		seen[g.ID] = true
+		for _, ch := range g.Children {
+			if e := verify(ch, g.ID, false); e != nil {
+				return e
+			}
+		}
+		return nil
+	}
+	if out.TraceID != traceID || out.Count != 1000 || out.CP != 1_000_000 || len(out.Roots) != 1 || len(out.Orphans) != 1 {
+		return fmt.Errorf("trace summary invalid: count=%d cp=%d roots=%d orphan=%d", out.Count, out.CP, len(out.Roots), len(out.Orphans))
+	}
+	expectPath := []string{"0000000000000001", "0000000000000003", "0000000000000005", fmt.Sprintf("%016x", 1001)}
+	if strings.Join(out.Path, ",") != strings.Join(expectPath, ",") {
+		return fmt.Errorf("critical path %v want %v", out.Path, expectPath)
+	}
+	if e := verify(out.Roots[0], "", false); e != nil {
+		return e
+	}
+	if e := verify(out.Orphans[0], "", true); e != nil {
+		return e
+	}
+	if len(seen) != len(want) {
+		return fmt.Errorf("tree presented %d of %d spans", len(seen), len(want))
 	}
 	return nil
 }
