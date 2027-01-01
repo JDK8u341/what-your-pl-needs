@@ -35,7 +35,7 @@ proc-supervise [--timeout-ms <T>] [--grace-ms <G>] [--retries <R>] [--backoff-ms
 Missing `-- <CMD>`, negative `--timeout-ms`/`--grace-ms`/`--retries`/`--backoff-ms`, or unknown flags → diagnostic to `stderr`, exit `2`.
 
 ### Flags & Defaults
-- `--timeout-ms <T>`: Per-attempt monotonic timeout in milliseconds (`0` = no timeout; default `0`).
+- `--timeout-ms <T>`: Per-attempt monotonic timeout in milliseconds (`0` = no timeout; default `0`). Capturing the complete output is part of the attempt: a leader that exits while another group member still holds a capture pipe open does not cancel the deadline.
 - `--grace-ms <G>`: Grace period after sending graceful termination before escalating to hard process-group kill (default `500`).
 - `--retries <R>`: Maximum retry attempts AFTER initial failure (`0` = single attempt; total max attempts = `R + 1`; default `0`). Retries trigger only on non-zero exit or timeout.
 - `--backoff-ms <B>`: Base backoff delay before retry `k` (`B * 2^k` ms; default `50`).
