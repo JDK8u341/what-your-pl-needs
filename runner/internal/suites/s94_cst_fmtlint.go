@@ -114,49 +114,8 @@ let   compute   a   b  =  (* inline *)  (a  +   b) * 2
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: inv, Message: "ok"}
 			},
 		},
-		{
-			Name:        "cst_lint_8_rules_and_fix",
-			Category:    CategoryConformance,
-			Description: "Exercise AST/CFG lint rules, JSON diagnostics, and conflict-free --fix rewrites",
-			Timeout:     15 * time.Second,
-			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				dir, clean, err := s8MakeDir(ctx, "s94-conf")
-				if err != nil {
-					return CustomRunResult{Message: err.Error()}
-				}
-				defer clean()
-				src := `let dead_cond x = if true then x else 0
-let shadow_fn x =
-  let x = x + 1 in
-  let unused = 99 in
-  x + 0
-let eq_bool b = if b = true then ((1)) else 2
-`
-				p := filepath.Join(dir, "lint.ml")
-				_ = s8WriteFile(p, []byte(src))
-				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "lint", "--json", p)
-				if o1.ExitCode != 0 {
-					return s8Fail(fmt.Sprintf("lint --json exit=%d", o1.ExitCode), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				if !strings.Contains(string(o1.Stdout), "rule") {
-					return s8Fail("expected rule diagnostics JSON, got "+string(o1.Stdout), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "lint", "--fix", "--json", p)
-				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
-				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 0 {
-					return s8Fail(fmt.Sprintf("lint --fix exit=%d", o2.ExitCode), 2, peak, dur, o2)
-				}
-				// Ensure fixed file still parses and formats cleanly!
-				o3 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "fmt", p)
-				peak = s7MaxU64(peak, o3.PeakRSSBytes)
-				dur += o3.Duration
-				if o3.ExitCode != 0 {
-					return s8Fail("post-fix file failed formatting: "+string(o3.Stderr), 3, peak, dur, o3)
-				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 3, Message: "ok"}
-			},
-		},
+		{Name: "fmt_100_comment_trivia_idempotent", Category: CategoryConformance, Description: "100 grammar-diverse fixtures across all three widths; exact anchored trivia/tokens and byte idempotence", Timeout: 30 * time.Second, CustomRun: s94TriviaGate},
+		{Name: "lint_8_rules_and_same_line_autofix", Category: CategoryConformance, Description: "All eight lint rules, exact occurrence spans, overlapping/disjoint same-line edits, correct typed rewrite", Timeout: 15 * time.Second, CustomRun: s94LintGate},
 		{
 			Name:        "cst_malformed_input_and_check_diff",
 			Category:    CategoryAdversarial,
@@ -179,10 +138,25 @@ let eq_bool b = if b = true then ((1)) else 2
 				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "fmt", bad)
 				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
 				dur := o1.Duration + o2.Duration
-				if o2.ExitCode == 0 {
+				if o2.ExitCode != 1 || len(o2.Stderr) == 0 {
 					return s8Fail("expected non-zero exit on malformed syntax", 2, peak, dur, o2)
 				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
+				if e := s8WriteFile(bad, []byte("(* (* *)")); e != nil {
+					return CustomRunResult{Message: e.Error()}
+				}
+				o3 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "fmt", bad)
+				peak = s7MaxU64(peak, o3.PeakRSSBytes)
+				dur += o3.Duration
+				if o3.ExitCode != 1 || len(o3.Stderr) == 0 {
+					return s8Fail("unclosed nested comment must fail with diagnostic", 3, peak, dur, o3)
+				}
+				o4 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "fmt", "--print-width", "0", ugly)
+				peak = s7MaxU64(peak, o4.PeakRSSBytes)
+				dur += o4.Duration
+				if o4.ExitCode != 2 || len(o4.Stderr) == 0 {
+					return s8Fail("invalid print width must exit 2 with diagnostic", 4, peak, dur, o4)
+				}
+				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 4, Message: "ok"}
 			},
 		},
 		{
