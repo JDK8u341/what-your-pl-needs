@@ -70,23 +70,25 @@ go build -o ../wypn ./cmd/wypn
 cd ..
 ```
 
-*(Windows PowerShell 可输出 `..\wypn.exe`，下文统一以 `wypn` 指代。)*
+*(下文从仓库根目录运行。Windows PowerShell 构建时可指定 `-o ..\wypn.exe`，然后用 `.\wypn.exe` 代替 `./wypn`。)*
 
 ### 2. 查看已注册挑战列表
 
 ```bash
-wypn list
+./wypn list
 ```
 
-### 3. 在净室 Go 参考实现上运行全部 100 题（`#01–#100`，`Passed = 100/100, Progress = 100`）
+### 3. 在净室 Go 参考实现上运行全部 100 题（`#01–#100`）
+
+完整验收需要启用 cgo、可用的 C 工具链（供原生夹具与 #90 FFI 使用），并允许本地子进程、回环网络和文件系统操作。`Passed`、`Progress` 以本次报告为准；`--skip-stress` 只运行 Gate 1，不计入完整通过数。
 
 ```bash
-wypn run --config reference/go/wypn.toml --only 1-100 --report report.json
+./wypn run --config reference/go/wypn.toml --only 1-100 --report report.json
 ```
 
 常用调试选项：
-- 仅跑单题或子集：`wypn test 1,17,30,45,68,93,100 --config reference/go/wypn.toml` 或 `wypn test 91-100 --config reference/go/wypn.toml`
-- 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-100 --skip-stress`
+- 仅跑单题或子集：`./wypn test 1,17,30,45,68,93,100 --config reference/go/wypn.toml` 或 `./wypn test 91-100 --config reference/go/wypn.toml`
+- 跳过压力测试（开发期快速跑功能回归）：`./wypn run --config reference/go/wypn.toml --only 1-100 --skip-stress`
 - 失败自动复现包：任意用例失败时，`wypn` 自动在 `.wypn-repro/<id>-<case>/` 下保存可重放复现包，包含 `meta.json`（完整命令参数、退出码、资源指标、往返 `act.Invoke` 子调用轨迹及大流/大夹具截断说明）、`stdin.bin`（超 1 MiB 流式 `StdinGen` 输入保存前 64 KiB `stdin_sample.bin` + 总字节数与 SHA-256）、`sandbox/`（`fs-sandbox` 初始输入夹具快照）、`subcall_<k>_{stdin,stdout,stderr}`（二次调用失败日志）、`expected.txt`、`actual.txt` 与 `stderr.txt`。
 
 ---
@@ -128,7 +130,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 然后按顺序从 `#01` 推进，随时查看你的 `Passed`、`Progress` 与 15 类设计压力健康度：
 
 ```bash
-wypn run --config path/to/your-pl/wypn.toml --only 1-100 --report mylang-report.json
+./wypn run --config path/to/your-pl/wypn.toml --only 1-100 --report mylang-report.json
 ```
 
 ---

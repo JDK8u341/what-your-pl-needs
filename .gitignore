@@ -2,6 +2,8 @@
 .wypn-build/
 .wypn-repro/
 report.json
+# Scratch directories from reference-run s8MakeDir (including #100 chaos WALs)
+/reference/go/wypn-s8-*/
 
 # Compiled binaries (anchored so runner/cmd/wypn/ source directory is never ignored)
 *.exe
