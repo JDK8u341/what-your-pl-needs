@@ -115,3 +115,12 @@ func TestRunAndTestSubcommandsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected report summary/baseline: summary=%+v baseline=%+v", rep.Summary, rep.Baseline)
 	}
 }
+
+func TestListRejectsInvalidSelection(t *testing.T) {
+	for _, args := range [][]string{{"list", "--stage", "11"}, {"list", "--stage", "0"}, {"list", "--stage=-2"}, {"list", "stray"}} {
+		var out, diag bytes.Buffer
+		if code := runCLI(args, suites.NewRegistry(), &out, &diag); code != 2 || out.Len() != 0 || diag.Len() == 0 {
+			t.Fatalf("%v: code %d, stdout %q, stderr %q", args, code, out.String(), diag.String())
+		}
+	}
+}

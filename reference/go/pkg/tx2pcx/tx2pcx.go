@@ -3,6 +3,7 @@ package tx2pcx
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -71,11 +72,12 @@ type shardTxRecord struct {
 
 // LockManager implements Wound-Wait deadlock prevention for shard keys.
 type LockManager struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	holders *mapx.Map[string, uint64] // key -> holder txID
-	wounded *mapx.Map[uint64, bool]   // txID -> wounded
-	closed  bool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	holders  *mapx.Map[string, uint64] // key -> holder txID
+	wounded  *mapx.Map[uint64, bool]   // txID -> wounded
+	prepared *mapx.Map[uint64, bool]   // durable YES votes; only a decision may release their locks
+	closed   bool
 }
 
 func u64Hash(k uint64) uint64 {
@@ -90,8 +92,9 @@ func u64Eq(a, b uint64) bool { return a == b }
 
 func NewLockManager() *LockManager {
 	lm := &LockManager{
-		holders: mapx.NewStringMap[uint64](),
-		wounded: mapx.New[uint64, bool](u64Hash, u64Eq),
+		holders:  mapx.NewStringMap[uint64](),
+		wounded:  mapx.New[uint64, bool](u64Hash, u64Eq),
+		prepared: mapx.New[uint64, bool](u64Hash, u64Eq),
 	}
 	lm.cond = sync.NewCond(&lm.mu)
 	return lm
@@ -114,6 +117,7 @@ func (lm *LockManager) IsWounded(txID uint64) bool {
 func (lm *LockManager) MarkWounded(txID uint64) {
 	lm.mu.Lock()
 	lm.wounded.Put(txID, true)
+	lm.prepared.Delete(txID)
 	lm.releaseHolderLocked(txID)
 	lm.cond.Broadcast()
 	lm.mu.Unlock()
@@ -133,6 +137,7 @@ func (lm *LockManager) releaseHolderLocked(txID uint64) {
 
 func (lm *LockManager) ReleaseTx(txID uint64) {
 	lm.mu.Lock()
+	lm.prepared.Delete(txID)
 	lm.releaseHolderLocked(txID)
 	lm.cond.Broadcast()
 	lm.mu.Unlock()
@@ -158,6 +163,12 @@ func (lm *LockManager) Acquire(key string, txID uint64, latestTSFn func(string) 
 		if !held || holder == txID {
 			lm.holders.Put(key, txID)
 			return "ok", woundedIDs
+		}
+		if lm.prepared.Has(holder) {
+			// A participant that has voted YES cannot revoke its vote.
+			// Even an older writer must retry rather than wound a
+			// prepared or in-doubt transaction.
+			return "write_conflict", nil
 		}
 		if txID < holder {
 			// Older wounds younger!
@@ -255,6 +266,7 @@ func (s *ShardServer) recoverLocked() error {
 			if rec, derr := decodeShardTxRecord(ent.Value); derr == nil {
 				s.txs.Put(rec.TxID, rec)
 				if rec.Status == shardPrepared {
+					s.locks.prepared.Put(rec.TxID, true)
 					for _, w := range rec.Writes {
 						s.locks.holders.Put(w.Key, rec.TxID)
 					}
@@ -325,7 +337,28 @@ func (s *ShardServer) latestCommitTSLocked(key string) uint64 {
 	return vers[len(vers)-1].CommitTS
 }
 
-func (s *ShardServer) persistKeyVersionsLocked(key string, vers []mvccVersion) {
+// snapshotVersion selects the most recent version visible at readTS.
+func snapshotVersion(vers []mvccVersion, readTS uint64) (mvccVersion, bool) {
+	for i := len(vers) - 1; i >= 0; i-- {
+		if vers[i].CommitTS <= readTS {
+			return vers[i], true
+		}
+	}
+	return mvccVersion{}, false
+}
+
+// Retain the anchor version visible at the oldest live snapshot and every
+// version after it. Readers before the current horizon are no longer active.
+func retainVersions(vers []mvccVersion, oldest uint64) []mvccVersion {
+	for i := len(vers) - 1; i > 0; i-- {
+		if vers[i].CommitTS <= oldest {
+			return append([]mvccVersion(nil), vers[i:]...)
+		}
+	}
+	return vers
+}
+
+func (s *ShardServer) persistKeyVersionsLocked(key string, vers []mvccVersion) error {
 	arr := make([]*jsonx.Value, len(vers))
 	for i, mv := range vers {
 		o := jsonx.ObjectVal()
@@ -334,7 +367,45 @@ func (s *ShardServer) persistKeyVersionsLocked(key string, vers []mvccVersion) {
 		arr[i] = o
 	}
 	b, _ := jsonx.EncodeCanonicalJCS(jsonx.ArrayVal(arr))
-	_ = s.wal.Put("mvcc:"+key, b, false)
+	return s.wal.Put("mvcc:"+key, b, false)
+}
+
+// recordPrepared atomically validates ownership and freezes every write lock
+// through the durable PREPARE record. The lock manager also takes s.mu to
+// check commit timestamps, so the order here must be locks.mu then s.mu.
+func (s *ShardServer) recordPrepared(txID, readTS uint64, writes []writeItem) string {
+	s.locks.mu.Lock()
+	defer s.locks.mu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if rec, exists := s.txs.Get(txID); exists {
+		switch rec.Status {
+		case shardPrepared, shardCommitted:
+			return "ok"
+		case shardAborted:
+			return "aborted"
+		}
+	}
+	if s.locks.closed || s.locks.wounded.Has(txID) {
+		return "wound"
+	}
+	for _, wi := range writes {
+		holder, held := s.locks.holders.Get(wi.Key)
+		if !held || holder != txID {
+			return "wound"
+		}
+		if s.latestCommitTSLocked(wi.Key) > readTS {
+			return "write_conflict"
+		}
+	}
+	rec := &shardTxRecord{TxID: txID, Status: shardPrepared, Writes: writes}
+	if err := s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(rec), true); err != nil {
+		return "shard_error"
+	}
+	s.txs.Put(txID, rec)
+	s.locks.prepared.Put(txID, true)
+	return "ok"
 }
 
 func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
@@ -348,18 +419,9 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		readTS := getU64(v, "read_ts")
 		key := getString(v, "key")
 		s.mu.Lock()
-		vers, ok := s.versions.Get(key)
-		var found bool
-		var valJSON string
-		if ok {
-			for i := len(vers) - 1; i >= 0; i-- {
-				if vers[i].CommitTS <= readTS {
-					found = true
-					valJSON = vers[i].ValJSON
-					break
-				}
-			}
-		}
+		vers, _ := s.versions.Get(key)
+		version, found := snapshotVersion(vers, readTS)
+		valJSON := version.ValJSON
 		s.mu.Unlock()
 		out := jsonx.ObjectVal()
 		out.ObjSet("found", jsonx.BoolVal(found))
@@ -477,11 +539,14 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			}
 		}
 
-		s.mu.Lock()
-		rec := &shardTxRecord{TxID: txID, Status: shardPrepared, Writes: writes}
-		s.txs.Put(txID, rec)
-		_ = s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(rec), true)
-		s.mu.Unlock()
+		if reason := s.recordPrepared(txID, readTS, writes); reason != "ok" {
+			out := jsonx.ObjectVal()
+			out.ObjSet("type", jsonx.StringVal("PREPARE_ABORT"))
+			out.ObjSet("tx_id", jsonx.UintVal(txID))
+			out.ObjSet("reason", jsonx.StringVal(reason))
+			writeJSON(w, 200, out)
+			return
+		}
 
 		out := jsonx.ObjectVal()
 		out.ObjSet("type", jsonx.StringVal("PREPARE_OK"))
@@ -498,25 +563,59 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		}
 		txID := getU64(v, "tx_id")
 		commitTS := getU64(v, "commit_ts")
+		// Optional internal GC watermark. A caller that omits it gets
+		// conservative retention, including decision replay on restart.
+		oldest := getU64(v, "retain_from")
 
 		s.mu.Lock()
 		rec, exists := s.txs.Get(txID)
-		if exists && rec.Status != shardCommitted {
+		if !exists || rec.Status == shardAborted || (rec.Status == shardCommitted && rec.CommitTS != commitTS) {
+			s.mu.Unlock()
+			_ = w.WriteSimple(409, []byte(`{"error":"no matching prepared/committed transaction"}`))
+			return
+		}
+		if rec.Status != shardCommitted {
+			updated := make(map[string][]mvccVersion)
 			for _, wi := range rec.Writes {
-				vers, _ := s.versions.Get(wi.Key)
-				vers = append(vers, mvccVersion{CommitTS: commitTS, ValJSON: wi.ValJSON})
-				for k := len(vers) - 1; k > 0 && vers[k].CommitTS < vers[k-1].CommitTS; k-- {
-					vers[k], vers[k-1] = vers[k-1], vers[k]
+				prev, _ := s.versions.Get(wi.Key)
+				vers := append([]mvccVersion(nil), prev...)
+				// A crash may have persisted this version before the
+				// COMMITTED record. Replaying the decision must not
+				// append duplicates at the same commit timestamp.
+				replayed := false
+				for i := len(vers) - 1; i >= 0; i-- {
+					if vers[i].CommitTS == commitTS {
+						vers[i].ValJSON = wi.ValJSON
+						replayed = true
+						break
+					}
 				}
-				if len(vers) > 64 {
-					vers = vers[len(vers)-64:]
+				if !replayed {
+					vers = append(vers, mvccVersion{CommitTS: commitTS, ValJSON: wi.ValJSON})
+					for k := len(vers) - 1; k > 0 && vers[k].CommitTS < vers[k-1].CommitTS; k-- {
+						vers[k], vers[k-1] = vers[k-1], vers[k]
+					}
 				}
-				s.versions.Put(wi.Key, vers)
-				s.persistKeyVersionsLocked(wi.Key, vers)
+				vers = retainVersions(vers, oldest)
+				if err := s.persistKeyVersionsLocked(wi.Key, vers); err != nil {
+					s.mu.Unlock()
+					_ = w.WriteSimple(503, []byte(`{"error":"version WAL write failed"}`))
+					return
+				}
+				updated[wi.Key] = vers
 			}
-			rec.Status = shardCommitted
-			rec.CommitTS = commitTS
-			_ = s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(rec), true)
+			decided := *rec
+			decided.Status = shardCommitted
+			decided.CommitTS = commitTS
+			if err := s.wal.Put("stx:"+coreio.FormatUintDecimal(txID), encodeShardTxRecord(&decided), true); err != nil {
+				s.mu.Unlock()
+				_ = w.WriteSimple(503, []byte(`{"error":"commit WAL sync failed"}`))
+				return
+			}
+			for k, vers := range updated {
+				s.versions.Put(k, vers)
+			}
+			s.txs.Put(txID, &decided)
 		}
 		s.mu.Unlock()
 		s.locks.ReleaseTx(txID)
@@ -556,6 +655,19 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		return
 
 	case "/shard/snapshot":
+		readTS := ^uint64(0) // legacy direct shard calls request latest
+		if r.RawQuery != "" {
+			var ok bool
+			if !strings.HasPrefix(r.RawQuery, "read_ts=") {
+				_ = w.WriteSimple(400, []byte(`{"error":"invalid snapshot timestamp"}`))
+				return
+			}
+			readTS, ok = coreio.ParseUint64(strings.TrimPrefix(r.RawQuery, "read_ts="))
+			if !ok {
+				_ = w.WriteSimple(400, []byte(`{"error":"invalid snapshot timestamp"}`))
+				return
+			}
+		}
 		s.mu.Lock()
 		kvObj := jsonx.ObjectVal()
 		var keys []string
@@ -567,7 +679,10 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		sortx.SortStable(keys, coreio.CompareStrings)
 		for _, k := range keys {
 			vers, _ := s.versions.Get(k)
-			latest := vers[len(vers)-1]
+			latest, visible := snapshotVersion(vers, readTS)
+			if !visible {
+				continue
+			}
 			vp, perr := jsonx.Parse([]byte(latest.ValJSON), jsonx.DefaultMaxDepth)
 			if perr != nil {
 				vp = jsonx.StringVal(latest.ValJSON)
@@ -627,6 +742,7 @@ type Coordinator struct {
 	nextTxID        uint64
 	nextTS          uint64
 	safeReadTS      uint64
+	readPins        map[uint64]int // active shard reads and global snapshot requests
 	inFlightCommits *mapx.Map[uint64, bool]
 	txs             *mapx.Map[uint64, *coordTxRecord]
 
@@ -658,15 +774,16 @@ func OpenCoordinator(dataDir string, shards []ShardSpec, faultPoint string) (*Co
 	sortx.SortStable(sids, coreio.CompareStrings)
 
 	c := &Coordinator{
-		dataDir:    dataDir,
-		wal:        db,
-		ring:       ring,
-		shardAddrs: shardAddrs,
-		shardIDs:   sids,
+		dataDir:         dataDir,
+		wal:             db,
+		ring:            ring,
+		shardAddrs:      shardAddrs,
+		shardIDs:        sids,
 		faultPoint:      faultPoint,
 		inFlightCommits: mapx.New[uint64, bool](u64Hash, u64Eq),
+		readPins:        make(map[uint64]int),
 		txs:             mapx.New[uint64, *coordTxRecord](u64Hash, u64Eq),
-		stopCh:     make(chan struct{}),
+		stopCh:          make(chan struct{}),
 	}
 
 	if v, err := db.Get("meta:next_tx_id"); err == nil {
@@ -741,8 +858,39 @@ func decodeCoordTxRecord(raw []byte) (*coordTxRecord, error) {
 	return tx, nil
 }
 
-func (c *Coordinator) persistTxWAL(tx *coordTxRecord) {
-	_ = c.wal.Put("ctx:"+coreio.FormatUintDecimal(tx.TxID), encodeCoordTxRecord(tx), true)
+func (c *Coordinator) persistTxWAL(tx *coordTxRecord) error {
+	return c.wal.Put("ctx:"+coreio.FormatUintDecimal(tx.TxID), encodeCoordTxRecord(tx), true)
+}
+
+// Pin a snapshot under c.mu before leaving it to perform network reads. This
+// also protects a GET that overlapped completion of its transaction.
+func (c *Coordinator) pinReadLocked(ts uint64) func() {
+	c.readPins[ts]++
+	return func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.readPins[ts]--
+		if c.readPins[ts] == 0 {
+			delete(c.readPins, ts)
+		}
+	}
+}
+
+// Future snapshots start at safeReadTS or later; only existing readers can
+// lower that watermark. It is safe to compact each shard using this bound.
+func (c *Coordinator) oldestReadLocked() uint64 {
+	oldest := c.safeReadTS
+	c.txs.ForEach(func(_ uint64, tx *coordTxRecord) {
+		if !tx.Aborted && tx.State != TxDone && tx.ReadTS < oldest {
+			oldest = tx.ReadTS
+		}
+	})
+	for ts := range c.readPins {
+		if ts < oldest {
+			oldest = ts
+		}
+	}
+	return oldest
 }
 
 func (c *Coordinator) recoverUnresolved() error {
@@ -763,9 +911,15 @@ func (c *Coordinator) recoverUnresolved() error {
 		}
 		switch tx.State {
 		case TxDecisionCommit:
-			c.broadcastCommit(tx.TouchedShards, tx.TxID, tx.CommitTS)
+			// Do not publish a safe read watermark if an in-doubt
+			// decision could not be recovered at every participant.
+			if err := c.broadcastCommit(tx.TouchedShards, tx.TxID, tx.CommitTS, 0); err != nil {
+				return err
+			}
 			tx.State = TxDone
-			c.persistTxWAL(tx)
+			if err := c.persistTxWAL(tx); err != nil {
+				return err
+			}
 		case TxPreparing, TxDecisionAbort:
 			c.broadcastAbort(tx.TouchedShards, tx.TxID)
 			tx.State = TxDone
@@ -832,29 +986,97 @@ func (c *Coordinator) shardFor(key string) (string, string) {
 	return sid, addr
 }
 
-func (c *Coordinator) broadcastCommit(shards []string, txID, commitTS uint64) {
+func (c *Coordinator) broadcastCommit(shards []string, txID, commitTS, retainFrom uint64) error {
 	reqObj := jsonx.ObjectVal()
 	reqObj.ObjSet("type", jsonx.StringVal("DO_COMMIT"))
 	reqObj.ObjSet("tx_id", jsonx.UintVal(txID))
 	reqObj.ObjSet("commit_ts", jsonx.UintVal(commitTS))
+	reqObj.ObjSet("retain_from", jsonx.UintVal(retainFrom))
 	payload, _ := jsonx.EncodeCanonicalJCS(reqObj)
 	for _, sid := range shards {
 		addr, ok := c.shardAddrs.Get(sid)
 		if !ok {
-			continue
+			return fmt.Errorf("tx %d: unknown shard %s", txID, sid)
 		}
+		acked := false
 		for tries := 0; tries < 5; tries++ {
-			st, _, err := c.httpCall(addr, "POST", "/shard/commit", payload, 1500*time.Millisecond)
+			st, body, err := c.httpCall(addr, "POST", "/shard/commit", payload, 1500*time.Millisecond)
 			if err == nil && st == 200 {
-				break
+				reply, parseErr := jsonx.Parse(body, jsonx.DefaultMaxDepth)
+				if parseErr == nil && getString(reply, "type") == "COMMIT_ACK" && getU64(reply, "tx_id") == txID {
+					acked = true
+					break
+				}
 			}
 			select {
 			case <-c.stopCh:
-				return
+				return fmt.Errorf("tx %d: coordinator stopped before %s acknowledged", txID, sid)
 			case <-time.After(30 * time.Millisecond):
 			}
 		}
+		if !acked {
+			return fmt.Errorf("tx %d: commit not acknowledged by %s", txID, sid)
+		}
 	}
+	return nil
+}
+
+// A durable decision may still need delivery. Retrying the same tx ID must
+// replay that decision with the original commit timestamp, not run PREPARE
+// again. Do not advance safeReadTS until every participant has acknowledged.
+func (c *Coordinator) completeCommit(tx *coordTxRecord) (uint64, error) {
+	c.mu.Lock()
+	commitTS := tx.CommitTS
+	if tx.State == TxDone {
+		c.mu.Unlock()
+		return commitTS, nil
+	}
+	if tx.State != TxDecisionCommit {
+		c.mu.Unlock()
+		return 0, errors.New("transaction has no commit decision")
+	}
+	// Re-sync an indeterminate WAL write before sending any DO_COMMIT.
+	if err := c.persistTxWAL(tx); err != nil {
+		c.mu.Unlock()
+		return 0, err
+	}
+	touched := append([]string(nil), tx.TouchedShards...)
+	oldest := c.oldestReadLocked()
+	c.mu.Unlock()
+
+	if c.faultPoint == "post_commit_log" {
+		os.Exit(1)
+	}
+
+	if err := c.broadcastCommit(touched, tx.TxID, commitTS, oldest); err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if tx.State == TxDone {
+		return commitTS, nil
+	}
+	done := *tx
+	done.State = TxDone
+	if err := c.persistTxWAL(&done); err != nil {
+		return 0, err
+	}
+	tx.State = TxDone
+	c.inFlightCommits.Delete(commitTS)
+	if c.inFlightCommits.Len() == 0 {
+		c.safeReadTS = c.nextTS
+	} else {
+		minFlight := c.nextTS
+		c.inFlightCommits.ForEach(func(ts uint64, _ bool) {
+			if ts < minFlight {
+				minFlight = ts
+			}
+		})
+		if minFlight > 0 && minFlight-1 > c.safeReadTS {
+			c.safeReadTS = minFlight - 1
+		}
+	}
+	return commitTS, nil
 }
 
 func (c *Coordinator) broadcastAbort(shards []string, txID uint64) {
@@ -941,10 +1163,13 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			_ = w.WriteSimple(409, []byte(`{"aborted":true}`))
 			return
 		}
-		if bufVal, hasBuf := tx.Writes.Get(key); hasBuf {
-			readTS := tx.ReadTS
+		if tx.State == TxDone {
 			c.mu.Unlock()
-			_ = readTS
+			_ = w.WriteSimple(409, []byte(`{"error":"transaction already completed"}`))
+			return
+		}
+		if bufVal, hasBuf := tx.Writes.Get(key); hasBuf {
+			c.mu.Unlock()
 			vp, perr := jsonx.Parse([]byte(bufVal), jsonx.DefaultMaxDepth)
 			if perr != nil {
 				vp = jsonx.StringVal(bufVal)
@@ -956,7 +1181,9 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			return
 		}
 		readTS := tx.ReadTS
+		unpin := c.pinReadLocked(readTS)
 		c.mu.Unlock()
+		defer unpin()
 
 		_, addr := c.shardFor(key)
 		reqObj := jsonx.ObjectVal()
@@ -1119,6 +1346,24 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			writeJSON(w, 200, out)
 			return
 		}
+		if tx.State == TxDecisionCommit {
+			c.mu.Unlock()
+			cts, err := c.completeCommit(tx)
+			if err != nil {
+				_ = w.WriteSimple(503, []byte(`{"error":"commit decision pending acknowledgements"}`))
+				return
+			}
+			out := jsonx.ObjectVal()
+			out.ObjSet("committed", jsonx.BoolVal(true))
+			out.ObjSet("commit_ts", jsonx.UintVal(cts))
+			writeJSON(w, 200, out)
+			return
+		}
+		if tx.State == TxPreparing {
+			c.mu.Unlock()
+			_ = w.WriteSimple(503, []byte(`{"error":"prepare in progress"}`))
+			return
+		}
 		if len(tx.TouchedShards) == 0 {
 			rts := tx.ReadTS
 			tx.CommitTS = rts
@@ -1142,7 +1387,12 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		touched := append([]string(nil), tx.TouchedShards...)
 		readTS := tx.ReadTS
 		tx.State = TxPreparing
-		c.persistTxWAL(tx)
+		if err := c.persistTxWAL(tx); err != nil {
+			tx.State = TxActive
+			c.mu.Unlock()
+			_ = w.WriteSimple(503, []byte(`{"error":"prepare WAL sync failed"}`))
+			return
+		}
 		c.mu.Unlock()
 
 		// Phase 1: PREPARE all touched shards
@@ -1201,38 +1451,27 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		}
 
 		c.mu.Lock()
+		if tx.Aborted {
+			c.mu.Unlock()
+			c.broadcastAbort(touched, txID)
+			out := jsonx.ObjectVal()
+			out.ObjSet("committed", jsonx.BoolVal(false))
+			writeJSON(w, 409, out)
+			return
+		}
 		c.nextTS++
 		commitTS := c.nextTS
 		tx.CommitTS = commitTS
 		tx.State = TxDecisionCommit
 		c.inFlightCommits.Put(commitTS, true)
 		_ = c.wal.Put("meta:next_ts", []byte(coreio.FormatUintDecimal(c.nextTS)), false)
-		c.persistTxWAL(tx)
 		c.mu.Unlock()
 
-		if c.faultPoint == "post_commit_log" {
-			os.Exit(1)
+		commitTS, err = c.completeCommit(tx)
+		if err != nil {
+			_ = w.WriteSimple(503, []byte(`{"error":"commit decision pending acknowledgements"}`))
+			return
 		}
-
-		c.broadcastCommit(touched, txID, commitTS)
-		c.mu.Lock()
-		c.inFlightCommits.Delete(commitTS)
-		if c.inFlightCommits.Len() == 0 {
-			c.safeReadTS = c.nextTS
-		} else {
-			minFlight := c.nextTS
-			c.inFlightCommits.ForEach(func(ts uint64, _ bool) {
-				if ts < minFlight {
-					minFlight = ts
-				}
-			})
-			if minFlight > 0 && minFlight-1 > c.safeReadTS {
-				c.safeReadTS = minFlight - 1
-			}
-		}
-		tx.State = TxDone
-		c.persistTxWAL(tx)
-		c.mu.Unlock()
 
 		out := jsonx.ObjectVal()
 		out.ObjSet("committed", jsonx.BoolVal(true))
@@ -1251,6 +1490,11 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 		c.mu.Lock()
 		tx, ok := c.txs.Get(txID)
 		var shards []string
+		if ok && (tx.State == TxDecisionCommit || (tx.State == TxDone && !tx.Aborted)) {
+			c.mu.Unlock()
+			_ = w.WriteSimple(409, []byte(`{"error":"commit decision cannot be aborted"}`))
+			return
+		}
 		if ok {
 			tx.Aborted = true
 			tx.State = TxDecisionAbort
@@ -1267,22 +1511,33 @@ func (c *Coordinator) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 	}
 
 	if r.Method == "GET" && r.Path == "/snapshot/all" {
+		c.mu.Lock()
+		readTS := c.safeReadTS
+		unpin := c.pinReadLocked(readTS)
+		c.mu.Unlock()
+		defer unpin()
+
 		kvObj := jsonx.ObjectVal()
 		for _, sid := range c.shardIDs {
 			addr, _ := c.shardAddrs.Get(sid)
-			st, respBody, cerr := c.httpCall(addr, "GET", "/shard/snapshot", nil, 1500*time.Millisecond)
+			st, respBody, cerr := c.httpCall(addr, "GET", "/shard/snapshot?read_ts="+coreio.FormatUintDecimal(readTS), nil, 1500*time.Millisecond)
 			if cerr != nil || st != 200 {
 				_ = w.WriteSimple(503, []byte(`{"error":"shard unavailable"}`))
 				return
 			}
 			rv, rerr := jsonx.Parse(respBody, jsonx.DefaultMaxDepth)
-			if rerr == nil {
-				if sub, ok := rv.ObjGet("kv"); ok && sub.Kind == jsonx.KindObject {
-					sub.ObjForEach(func(k string, val *jsonx.Value) {
-						kvObj.ObjSet(k, val)
-					})
-				}
+			if rerr != nil || rv.Kind != jsonx.KindObject {
+				_ = w.WriteSimple(503, []byte(`{"error":"invalid shard snapshot"}`))
+				return
 			}
+			sub, ok := rv.ObjGet("kv")
+			if !ok || sub.Kind != jsonx.KindObject {
+				_ = w.WriteSimple(503, []byte(`{"error":"invalid shard snapshot"}`))
+				return
+			}
+			sub.ObjForEach(func(k string, val *jsonx.Value) {
+				kvObj.ObjSet(k, val)
+			})
 		}
 		out := jsonx.ObjectVal()
 		out.ObjSet("kv", kvObj)

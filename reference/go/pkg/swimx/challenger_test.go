@@ -64,14 +64,6 @@ func TestChallengerTimedOutPingReqRelayMapBoundedness(t *testing.T) {
 func TestChallengerWireIncarnationRefutationAndRace(t *testing.T) {
 	var outMu sync.Mutex
 	var out bytes.Buffer
-	type syncWriter struct {
-		mu *sync.Mutex
-		b  *bytes.Buffer
-	}
-	sw := &bytes.Buffer{}
-	_ = outMu
-	_ = out
-	_ = sw
 
 	n := NewNode(Config{
 		NodeID:           "n2",

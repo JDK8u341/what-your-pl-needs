@@ -443,6 +443,23 @@ func s70RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: "adversarial unknown tx & commit idempotency verified"}
 }
 
+// A failed /tx/get is not a successful read of a zero balance. Every
+// account in the stress workload was seeded with an integer value.
+func s70Balance(m map[string]any) (int64, bool) {
+	if m["found"] != true {
+		return 0, false
+	}
+	return s70IntBalance(m["value"])
+}
+
+func s70IntBalance(value any) (int64, bool) {
+	n, ok := s7ToInt64(value)
+	if f, isFloat := value.(float64); isFloat && float64(n) != f {
+		return 0, false
+	}
+	return n, ok
+}
+
 func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		baseDir := filepath.Join(ctx.WorkDir, fmt.Sprintf("s70_stress_%d", totalTx))
@@ -475,6 +492,8 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 		workStart := time.Now()
 		var committed atomic.Int64
 		var wg sync.WaitGroup
+		var errorOnce sync.Once
+		var readError string
 		workers := 4
 		perW := totalTx / workers
 		for w := 0; w < workers; w++ {
@@ -495,14 +514,21 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 						if err != nil {
 							continue
 						}
-						_, gS, errS := s70HTTPJSON(cl, "POST", base+"/tx/get", map[string]any{"tx_id": tid, "key": kSrc})
-						_, gD, errD := s70HTTPJSON(cl, "POST", base+"/tx/get", map[string]any{"tx_id": tid, "key": kDst})
-						if errS != nil || errD != nil {
+						cS, gS, errS := s70HTTPJSON(cl, "POST", base+"/tx/get", map[string]any{"tx_id": tid, "key": kSrc})
+						cD, gD, errD := s70HTTPJSON(cl, "POST", base+"/tx/get", map[string]any{"tx_id": tid, "key": kDst})
+						if errS != nil || errD != nil || cS != 200 || cD != 200 {
 							_, _, _ = s70HTTPJSON(cl, "POST", base+"/tx/abort", map[string]any{"tx_id": tid})
 							continue
 						}
-						vS, _ := s7ToInt64(gS["value"])
-						vD, _ := s7ToInt64(gD["value"])
+						vS, validS := s70Balance(gS)
+						vD, validD := s70Balance(gD)
+						if !validS || !validD {
+							errorOnce.Do(func() {
+								readError = fmt.Sprintf("tx %d read invalid account balance: %s=%v %s=%v", tid, kSrc, gS, kDst, gD)
+							})
+							_, _, _ = s70HTTPJSON(cl, "POST", base+"/tx/abort", map[string]any{"tx_id": tid})
+							return
+						}
 						c1, _, _ := s70HTTPJSON(cl, "POST", base+"/tx/put", map[string]any{"tx_id": tid, "key": kSrc, "value": vS - 10})
 						if c1 != 200 {
 							continue
@@ -523,15 +549,22 @@ func s70MakeStressRun(totalTx int) func(CustomRunContext) CustomRunResult {
 		wg.Wait()
 		workDur := time.Since(workStart)
 
-		_, snap, err := s70HTTPJSON(cl, "GET", base+"/snapshot/all", nil)
+		snapStatus, snap, err := s70HTTPJSON(cl, "GET", base+"/snapshot/all", nil)
 		tc.Close()
+		if readError != "" {
+			return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: readError}
+		}
 		kv, _ := snap["kv"].(map[string]any)
 		var sum int64
 		for i := 0; i < numAccts; i++ {
-			v, _ := s7ToInt64(kv[fmt.Sprintf("acct-%02d", i)])
+			key := fmt.Sprintf("acct-%02d", i)
+			v, valid := s70IntBalance(kv[key])
+			if !valid {
+				return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("snapshot status=%d err=%v missing/invalid balance %s", snapStatus, err, key)}
+			}
 			sum += v
 		}
-		if err != nil || sum != numAccts*1000 || committed.Load() == 0 {
+		if err != nil || snapStatus != 200 || sum != numAccts*1000 || committed.Load() == 0 {
 			return CustomRunResult{Passed: false, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("conservation violated sum=%d (want %d) committed=%d err=%v", sum, numAccts*1000, committed.Load(), err)}
 		}
 		return CustomRunResult{Passed: true, Duration: workDur, PeakRSSBytes: tc.peakRSS, InvocationCount: tc.invCount, Message: fmt.Sprintf("3-shard 2PC %d transfers committed (sum=%d invariant preserved!)", committed.Load(), sum)}

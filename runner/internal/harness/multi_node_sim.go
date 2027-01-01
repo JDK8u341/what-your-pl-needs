@@ -13,14 +13,17 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/JDK8u341/what-your-pl-needs/runner/internal/maelstrom"
 	"github.com/JDK8u341/what-your-pl-needs/runner/internal/suites"
 )
 
 // MaelstromMessage represents the standard Maelstrom JSON-over-stdio message envelope.
-type MaelstromMessage struct {
-	Src  string         `json:"src"`
-	Dest string         `json:"dest"`
-	Body map[string]any `json:"body"`
+type MaelstromMessage = maelstrom.Message
+
+// Message IDs are scoped to their sender, not globally unique across nodes.
+type clientReplyKey struct {
+	client string
+	id     int64
 }
 
 // NemesisConfig configures deterministic network fault injection inside a Maelstrom Cluster.
@@ -82,7 +85,7 @@ type Cluster struct {
 	partActive    bool
 	asymDrops     map[string]float64 // "src->dest" -> drop rate
 	nemesis       NemesisConfig
-	pendingRPCs   map[int64]chan MaelstromMessage
+	pendingRPCs   map[clientReplyKey]chan MaelstromMessage
 	nextMsgID     atomic.Int64
 	maxPeakRSS    uint64
 	invocations   int
@@ -128,7 +131,7 @@ func NewCluster(ctx context.Context, cfg ClusterConfig) (*Cluster, error) {
 		partitions:  make(map[string]int),
 		asymDrops:   make(map[string]float64),
 		nemesis:     cfg.Nemesis,
-		pendingRPCs: make(map[int64]chan MaelstromMessage),
+		pendingRPCs: make(map[clientReplyKey]chan MaelstromMessage),
 	}, nil
 }
 
@@ -256,9 +259,10 @@ func (c *Cluster) routeMessage(msg MaelstromMessage) {
 		if rawReplyTo, ok := msg.Body["in_reply_to"]; ok {
 			if replyTo, okNum := toInt64(rawReplyTo); okNum {
 				c.mu.Lock()
-				ch, waiting := c.pendingRPCs[replyTo]
+				key := clientReplyKey{client: msg.Dest, id: replyTo}
+				ch, waiting := c.pendingRPCs[key]
 				if waiting {
-					delete(c.pendingRPCs, replyTo)
+					delete(c.pendingRPCs, key)
 				}
 				c.mu.Unlock()
 				if waiting {
@@ -460,8 +464,14 @@ func (c *Cluster) SendClientRPC(ctx context.Context, clientID, dest string, body
 		c.mu.Unlock()
 		return MaelstromMessage{}, fmt.Errorf("destination node %q is not alive", dest)
 	}
-	c.pendingRPCs[msgID] = ch
+	key := clientReplyKey{client: clientID, id: msgID}
+	c.pendingRPCs[key] = ch
 	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.pendingRPCs, key)
+		c.mu.Unlock()
+	}()
 
 	raw, err := json.Marshal(MaelstromMessage{
 		Src:  clientID,
@@ -469,9 +479,6 @@ func (c *Cluster) SendClientRPC(ctx context.Context, clientID, dest string, body
 		Body: bodyCopy,
 	})
 	if err != nil {
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return MaelstromMessage{}, err
 	}
 	raw = append(raw, '\n')
@@ -485,19 +492,10 @@ func (c *Cluster) SendClientRPC(ctx context.Context, clientID, dest string, body
 	case rep := <-ch:
 		return rep, nil
 	case <-timer.C:
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return MaelstromMessage{}, fmt.Errorf("RPC msg_id=%d to %s timed out after %s", msgID, dest, timeout)
 	case <-ctx.Done():
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return MaelstromMessage{}, ctx.Err()
 	case <-c.ctx.Done():
-		c.mu.Lock()
-		delete(c.pendingRPCs, msgID)
-		c.mu.Unlock()
 		return MaelstromMessage{}, c.ctx.Err()
 	}
 }

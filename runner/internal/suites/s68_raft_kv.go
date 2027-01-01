@@ -1,6 +1,7 @@
 package suites
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -70,14 +71,24 @@ func s68RaftKV() ChallengeSuite {
 
 func s68FindLeader(cl *s7Cluster, nodes []string, timeout time.Duration) (string, int64, error) {
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	call := func(n, typ string) (s7MaelstromMsg, error) {
+		if cl.ctx.Ctx != nil && cl.ctx.Ctx.Err() != nil {
+			return s7MaelstromMsg{}, cl.ctx.Ctx.Err()
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return s7MaelstromMsg{}, context.DeadlineExceeded
+		}
+		return cl.SendClientRPC("c1", n, map[string]any{"type": typ}, min(remaining, 500*time.Millisecond))
+	}
+	for time.Now().Before(deadline) && (cl.ctx.Ctx == nil || cl.ctx.Ctx.Err() == nil) {
 		for _, n := range nodes {
-			_, _ = cl.SendClientRPC("c1", n, map[string]any{"type": "tick"}, 500*time.Millisecond)
+			_, _ = call(n, "tick")
 		}
 		var bestLeader string
 		var bestTerm int64
 		for _, n := range nodes {
-			rep, err := cl.SendClientRPC("c1", n, map[string]any{"type": "raft_status"}, 500*time.Millisecond)
+			rep, err := call(n, "raft_status")
 			if err != nil {
 				continue
 			}
@@ -370,6 +381,37 @@ func s68RunAdversarial(ctx CustomRunContext) CustomRunResult {
 	return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: st.PeakRSSBytes, InvocationCount: st.InvocationCount, Message: "adversarial Raft codes (20, 11, 22) verified"}
 }
 
+// s68LeaderTracker serializes failover discovery across the concurrent clients.
+// A failed operation stays in the history; refreshing the endpoint is for the
+// *next* operation, not a retry of a potentially committed write or CAS.
+type s68LeaderTracker struct {
+	mu       sync.Mutex
+	node     string
+	epoch    uint64
+	discover func() (string, error)
+}
+
+func (t *s68LeaderTracker) target() (string, uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.node, t.epoch
+}
+
+func (t *s68LeaderTracker) after(epoch uint64, outcome s7HistoryOutcome) {
+	if outcome != s7OutcomeInfo {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if epoch != t.epoch {
+		return // a concurrent client already refreshed this generation
+	}
+	if leader, err := t.discover(); err == nil && leader != "" {
+		t.node = leader
+	}
+	t.epoch++
+}
+
 func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
 		start := time.Now()
@@ -389,9 +431,23 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 		if err != nil {
 			return CustomRunResult{Passed: false, Message: err.Error()}
 		}
-		// Keep track of current likely leader for client requests
-		var leaderMu sync.Mutex
-		curLeader := leader
+		// Briefly back off during an election, then look up the actual
+		// leader rather than exhausting the fixed-size workload on followers.
+		tracker := s68LeaderTracker{node: leader, discover: func() (string, error) {
+			timer := time.NewTimer(60 * time.Millisecond)
+			defer timer.Stop()
+			var done <-chan struct{}
+			if ctx.Ctx != nil {
+				done = ctx.Ctx.Done()
+			}
+			select {
+			case <-done:
+				return "", ctx.Ctx.Err()
+			case <-timer.C:
+			}
+			node, _, err := s68FindLeader(cl, all, 5*time.Second)
+			return node, err
+		}}
 
 		// Partition-free + fault phase: spread across 16 keys so exact linearizability is blazingly fast
 		numKeys := 16
@@ -439,9 +495,10 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 						return
 					}
 					key := fmt.Sprintf("k%d", (wid*perW+i)%numKeys)
-					leaderMu.Lock()
-					target := curLeader
-					leaderMu.Unlock()
+					target, epoch := tracker.target()
+					if ctx.Ctx != nil && ctx.Ctx.Err() != nil {
+						return
+					}
 
 					inv := seqCounter.Add(1)
 					var op s7HistoryOp
@@ -460,15 +517,6 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 							okOps.Add(1)
 						} else {
 							op.Outcome = s7OutcomeInfo
-							if nl, ok := rep.Body["leader_id"].(string); ok && nl != "" {
-								leaderMu.Lock()
-								curLeader = nl
-								leaderMu.Unlock()
-							} else {
-								leaderMu.Lock()
-								curLeader = all[(wid+i)%len(all)]
-								leaderMu.Unlock()
-							}
 						}
 					case 1:
 						oldV := int64((i % 5) + 1)
@@ -519,6 +567,7 @@ func s68MakeStressRun(totalOps int) func(CustomRunContext) CustomRunResult {
 					histMu.Lock()
 					history = append(history, op)
 					histMu.Unlock()
+					tracker.after(epoch, op.Outcome)
 				}
 			}(w)
 		}

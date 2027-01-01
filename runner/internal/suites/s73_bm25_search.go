@@ -16,8 +16,8 @@ func s73BM25Search() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1+L2",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-01", "DP-02", "DP-12"},
-		Reuses:          []int{6, 10, 11, 26, 34},
+		DesignPressures: []string{"DP-01", "DP-02", "DP-12", "DP-14"},
+		Reuses:          []int{2, 5, 6, 11, 26, 32, 34},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

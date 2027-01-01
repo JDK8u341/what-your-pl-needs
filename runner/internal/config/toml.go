@@ -42,10 +42,11 @@ func parseTOML(src string) (tomlDoc, error) {
 			continue
 		}
 
-		key, err := p.parseKey()
+		keyParts, err := p.parseKey()
 		if err != nil {
 			return nil, err
 		}
+		key := strings.Join(keyParts, ".")
 		p.skipHorizontalWS()
 		if p.eof() || p.peek() != '=' {
 			return nil, p.errf("expected '=' after key %q", key)
@@ -70,10 +71,10 @@ func parseTOML(src string) (tomlDoc, error) {
 
 		// Handle dotted keys like a.b = "x" by routing into sub-table if needed.
 		targetSec := section
-		leafKey := key
-		if idx := strings.LastIndex(key, "."); idx >= 0 {
-			prefix := key[:idx]
-			leafKey = key[idx+1:]
+		// A period inside a quoted key is data, not a table separator.
+		leafKey := keyParts[len(keyParts)-1]
+		if len(keyParts) > 1 {
+			prefix := strings.Join(keyParts[:len(keyParts)-1], ".")
 			if targetSec == "" {
 				targetSec = prefix
 			} else {
@@ -186,12 +187,12 @@ func (p *tomlParser) parseSectionHeader() (string, error) {
 	return strings.Join(parts, "."), nil
 }
 
-func (p *tomlParser) parseKey() (string, error) {
+func (p *tomlParser) parseKey() ([]string, error) {
 	var parts []string
 	for {
 		part, err := p.parseSingleKey()
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		parts = append(parts, part)
 		p.skipHorizontalWS()
@@ -202,7 +203,7 @@ func (p *tomlParser) parseKey() (string, error) {
 		}
 		break
 	}
-	return strings.Join(parts, "."), nil
+	return parts, nil
 }
 
 func (p *tomlParser) parseSingleKey() (string, error) {

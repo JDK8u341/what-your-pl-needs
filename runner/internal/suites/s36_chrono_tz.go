@@ -128,7 +128,7 @@ func buildEmbeddedTZifFixtures() (ny, utc, lordHowe, kolkata, v3Ext []byte) {
 		{offsetSec: 39600, isDST: true, abbr: "+11"},
 	}
 	lhTrans := []refTZTrans{
-		{when: time.Date(2024, 4, 6, 15, 0, 0, 0, time.UTC).Unix(), typeIdx: 0},  // 2024-04-07 02:00+11 -> 01:30+10:30
+		{when: time.Date(2024, 4, 6, 15, 0, 0, 0, time.UTC).Unix(), typeIdx: 0},   // 2024-04-07 02:00+11 -> 01:30+10:30
 		{when: time.Date(2024, 10, 5, 15, 30, 0, 0, time.UTC).Unix(), typeIdx: 1}, // 2024-10-06 02:00+10:30 -> 02:30+11
 	}
 	lordHowe = refBuildTZif('2', lhTypes, lhTrans, "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0/2")
@@ -335,6 +335,7 @@ func buildCases36ChronoTZ() []TestCase {
 						// Pre-1970 negative epoch -1 in UTC & NY
 						{"neg_epoch_utc", []string{"convert", "--tzfile", "utc.tzif", "--epoch", "-1"}, `{"epoch":-1,"rfc3339":"1969-12-31T23:59:59+00:00","utc":"1969-12-31T23:59:59Z","offset_sec":0,"is_dst":false,"abbr":"UTC","status":"unique"}`},
 						{"neg_epoch_ny", []string{"convert", "--tzfile", "ny.tzif", "--epoch", "-1"}, `{"epoch":-1,"rfc3339":"1969-12-31T18:59:59-05:00","utc":"1969-12-31T23:59:59Z","offset_sec":-18000,"is_dst":false,"abbr":"EST","status":"unique"}`},
+						{"neg_subsecond_to_zero", []string{"convert", "--tzfile", "utc.tzif", "--rfc3339", "1970-01-01T00:59:59.5+01:00"}, `{"epoch":0,"rfc3339":"1970-01-01T00:00:00+00:00","utc":"1970-01-01T00:00:00Z","offset_sec":0,"is_dst":false,"abbr":"UTC","status":"unique"}`},
 						// Non-hour fixed +05:30 Kolkata via --rfc3339 (fractional seconds truncated)
 						{"kolkata_rfc3339", []string{"convert", "--tzfile", "kolkata.tzif", "--rfc3339", "2024-06-15T10:00:00.789Z"}, `{"epoch":1718445600,"rfc3339":"2024-06-15T15:30:00+05:30","utc":"2024-06-15T10:00:00Z","offset_sec":19800,"is_dst":false,"abbr":"IST","status":"unique"}`},
 						// Post-2038 year 2100 summer in NY via POSIX TZ footer EST5EDT,M3.2.0,M11.1.0

@@ -15,10 +15,10 @@ func s77StreamWindow() ChallengeSuite {
 		Slug:            "stream-window",
 		Title:           "Streaming Event-Time Windows, Watermarks & Checkpointed Recovery",
 		Stage:           8,
-		HostTier:        "L1+L3+L4",
+		HostTier:        "L1+L3",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-01", "DP-11", "DP-12"},
-		Reuses:          []int{6, 11, 22, 47, 57, 64},
+		DesignPressures: []string{"DP-06", "DP-10", "DP-11"},
+		Reuses:          []int{11, 20, 36, 47, 64},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

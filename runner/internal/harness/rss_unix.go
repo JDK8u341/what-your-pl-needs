@@ -16,7 +16,8 @@ import (
 )
 
 // RunProcess executes a child process on Unix (Linux/macOS) in its own process group so
-// timeouts terminate the entire descendant tree, and collects exact Peak RSS from rusage.Maxrss.
+// timeouts terminate the entire descendant tree, and collects kernel-reported Peak RSS from rusage.Maxrss. On Linux this may
+// include pre-exec memory; see docs/LINUX_RSS.md.
 func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	if len(spec.Argv) == 0 {
 		return ProcessResult{StartErr: fmt.Errorf("empty argv")}
@@ -106,10 +107,21 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		// Drain pipes before Wait as required by os/exec.Cmd.StdoutPipe contract.
 		so := <-stdoutCh
 		se := <-stderrCh
-		closeStdin()
-		stdinErr := <-stdinErrCh
+		// EOF on both output streams does not imply the child has finished
+		// reading stdin. Wait reaps the process and closes its remaining pipes.
 		werr := cmd.Wait()
+		stdinErr := <-stdinErrCh
+		var peak uint64
+		if cmd.ProcessState != nil {
+			if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru.Maxrss > 0 {
+				peak = uint64(ru.Maxrss)
+				if runtime.GOOS != "darwin" {
+					peak *= 1024 // Linux/BSD report KiB; Darwin reports bytes.
+				}
+			}
+		}
 		waitCh <- waitOutcome{
+			peakRSS:   peak,
 			waitErr:   werr,
 			stdout:    so.data,
 			stdoutErr: so.err,
@@ -123,6 +135,7 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	select {
 	case out := <-waitCh:
 		res.Duration = time.Since(start)
+		res.PeakRSSBytes = out.peakRSS
 		waitErr = out.waitErr
 		res.Stdout = out.stdout
 		res.StdoutErr = out.stdoutErr
@@ -138,6 +151,7 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		closeStdin()
 		select {
 		case out := <-waitCh:
+			res.PeakRSSBytes = out.peakRSS
 			waitErr = out.waitErr
 			res.Stdout = out.stdout
 			res.StdoutErr = out.stdoutErr
@@ -157,21 +171,11 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		}
 	}
 
-	if cmd.ProcessState != nil {
-		if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru != nil && ru.Maxrss > 0 {
-			if runtime.GOOS == "darwin" {
-				res.PeakRSSBytes = uint64(ru.Maxrss)
-			} else {
-				// Linux and BSDs report ru_maxrss in kilobytes.
-				res.PeakRSSBytes = uint64(ru.Maxrss) * 1024
-			}
-		}
-	}
-
 	return res
 }
 
 type waitOutcome struct {
+	peakRSS   uint64
 	waitErr   error
 	stdout    []byte
 	stdoutErr error

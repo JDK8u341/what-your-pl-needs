@@ -17,8 +17,8 @@ func s72LSMStore() ChallengeSuite {
 		Stage:           8,
 		HostTier:        "L1+L3",
 		HarnessMode:     "fs-sandbox",
-		DesignPressures: []string{"DP-04", "DP-07", "DP-11", "DP-12"},
-		Reuses:          []int{6, 11, 22, 47},
+		DesignPressures: []string{"DP-01", "DP-06", "DP-11", "DP-12"},
+		Reuses:          []int{22, 23, 26, 27, 47},
 		Cases: func() []TestCase {
 			return []TestCase{
 				{

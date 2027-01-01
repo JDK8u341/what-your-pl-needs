@@ -52,7 +52,7 @@ Unknown subcommand, missing required flags, or invalid arguments → diagnostic 
     ]
   }
   ```
-  - `entries` is sorted strictly ASC by `path` (UTF-8 byte order). Directories with no files still contribute to Merkle tree structure if empty? Specify cleanly: include explicit `"type": "dir"` entries for empty directories (or all directories? Let's include `"type": "dir"` ONLY for empty leaf directories? No, even cleaner: include all files and symlinks, plus `"type": "dir"` entries for empty directories so empty-dir creation/deletion is also tracked; or include every entry visited. Let's specify: `entries` contains all regular files, symlinks, and empty directories, sorted ASC by `path`).
+  - `entries` contains all regular files, symlinks, and empty leaf directories below the root, sorted strictly ascending by UTF-8 path bytes. Non-empty directories contribute to the Merkle tree but have no explicit manifest entry.
   - `mode` is normalized cross-platform octal permission string (e.g. `"0644"` or `"0755"` for executable regular files, `"0777"` for symlinks, `"0755"` for dirs; on Windows map read-only vs writable + `.exe`/executable bit cleanly and deterministically).
 
 #### 2. `fs-snap diff --old <SNAP_A> --new <SNAP_B>`

@@ -197,7 +197,13 @@ func superviseOnce(spec SuperviseSpec) SuperviseReport {
 
 	waitCh := make(chan error, 1)
 	go func() {
-		waitCh <- cmd.Wait()
+		err := cmd.Wait()
+		// The leader may exit while another member of its process group
+		// still owns the output pipes. Keep the deadline armed through EOF
+		// so the normal TERM/KILL sequence can finish draining the tree.
+		_ = inW.Close()
+		drainWG.Wait()
+		waitCh <- err
 	}()
 
 	reason := "exited"
@@ -232,9 +238,6 @@ func superviseOnce(spec SuperviseSpec) SuperviseReport {
 	} else {
 		waitErr = <-waitCh
 	}
-
-	_ = inW.Close()
-	drainWG.Wait()
 
 	durMS := time.Since(t0).Milliseconds()
 	exitCode := 0

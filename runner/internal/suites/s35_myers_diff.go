@@ -369,6 +369,16 @@ func buildCases35MyersDiff() []TestCase {
 
 		// ---- Gate 1: Conformance ----
 		{
+			Name:        "multihunk_input_coordinates",
+			Category:    CategoryConformance,
+			Description: "Apply an insertion followed by a zero-context replacement at a repeated line in original-file coordinates",
+			Argv:        []string{"patch", "--patch", "-", "a.txt"},
+			Stdin:       []byte("--- a.txt\n+++ b.txt\n@@ -0,0 +1 @@\n+new\n@@ -2 +3 @@\n-same\n+changed\n"),
+			Fixtures:    []FixtureFile{{RelPath: "a.txt", Content: []byte("head\nsame\nsame\nend\n")}},
+			Timeout:     10 * time.Second,
+			Oracle:      oracle.ExactBytes{Expected: []byte("new\nhead\nchanged\nsame\nend\n"), WantExit: 0},
+		},
+		{
 			Name:        "context_merge_and_u0",
 			Category:    CategoryConformance,
 			Description: "-U 3 merges overlapping/touching context windows & splits distant edits; -U 0 emits minimal zero-context hunks; both round-trip via patch",

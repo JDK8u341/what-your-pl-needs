@@ -498,7 +498,7 @@ func (b *winManagedBackend) SignalTerm() error {
 }
 
 func (b *winManagedBackend) Kill() error {
-	_ = b.stdinW.Close()
+	defer b.stdinW.Close()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.killed {
@@ -570,13 +570,13 @@ type winConsoleScreenBufferInfo struct {
 
 func enableRawTerminalForTest() func() {
 	const (
-		enableProcessedInput      = 0x0001
-		enableLineInput           = 0x0002
-		enableEchoInput           = 0x0004
-		enableWindowInput         = 0x0008
-		enableVirtualTerminalIn   = 0x0020
-		enableProcessedOutput     = 0x0001
-		enableVirtualTerminalOut  = 0x0004
+		enableProcessedInput     = 0x0001
+		enableLineInput          = 0x0002
+		enableEchoInput          = 0x0004
+		enableWindowInput        = 0x0008
+		enableVirtualTerminalIn  = 0x0020
+		enableProcessedOutput    = 0x0001
+		enableVirtualTerminalOut = 0x0004
 	)
 	hIn, errIn := syscall.GetStdHandle(syscall.STD_INPUT_HANDLE)
 	var oldIn uint32

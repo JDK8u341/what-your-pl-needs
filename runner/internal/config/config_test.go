@@ -184,3 +184,23 @@ func TestLoadFile(t *testing.T) {
 		t.Fatalf("ResolvedWorkDir = %q, want %q", cfg.ResolvedWorkDir(), dir)
 	}
 }
+
+func TestQuotedDottedEnvKeys(t *testing.T) {
+	cfg, err := Parse([]byte("env.'one.dot' = 'first'\n[lifecycle]\nrun_cmd=['tool']\n[env]\n\"two.dots.here\" = 'second'\n"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"one.dot": "first", "two.dots.here": "second"}
+	if !reflect.DeepEqual(cfg.Env, want) {
+		t.Fatalf("env = %#v, want %#v", cfg.Env, want)
+	}
+}
+
+func TestBuildTimeoutMustFitDuration(t *testing.T) {
+	// This is the first integral seconds value whose nanosecond conversion
+	// overflows time.Duration. A negative timeout disables enforcement.
+	_, err := Parse([]byte("[lifecycle]\nrun_cmd=['tool']\nbuild_timeout_sec=9223372037\n"), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "build_timeout_sec") {
+		t.Fatalf("expected useful timeout error, got %v", err)
+	}
+}

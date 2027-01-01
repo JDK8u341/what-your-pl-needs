@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -161,6 +162,9 @@ func Parse(data []byte, baseDir string) (*Config, error) {
 			}
 			if n <= 0 {
 				return nil, fmt.Errorf("lifecycle.build_timeout_sec must be > 0, got %d", n)
+			}
+			if int64(int(n)) != n || n > math.MaxInt64/int64(time.Second) {
+				return nil, fmt.Errorf("lifecycle.build_timeout_sec is too large: %d", n)
 			}
 			cfg.Lifecycle.BuildTimeoutSec = int(n)
 		default:

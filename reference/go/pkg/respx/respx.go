@@ -328,8 +328,8 @@ type storeEntry struct {
 }
 
 type cmdItem struct {
-	args   [][]byte
-	resp3  bool
+	args  [][]byte
+	resp3 bool
 }
 
 type actorReq struct {
@@ -952,25 +952,6 @@ func (s *Server) runActor() {
 	defer syncTicker.Stop()
 	dirtyWAL := false
 
-	processReq := func(req actorReq) bool {
-		nowMs := s.nowMs()
-		outs := make([]Value, len(req.cmds))
-		anyMutated := false
-		for i, c := range req.cmds {
-			v, m := s.execCmd(c.args, c.resp3, nowMs, true)
-			outs[i] = v
-			if m {
-				anyMutated = true
-			}
-		}
-		if req.isTx {
-			req.reply <- []Value{{Kind: KindArray, Arr: outs}}
-		} else {
-			req.reply <- outs
-		}
-		return anyMutated
-	}
-
 	for {
 		select {
 		case <-s.stopCh:
@@ -1031,7 +1012,6 @@ func (s *Server) runActor() {
 			}
 		}
 	}
-	_ = processReq
 }
 
 func (s *Server) submit(cmds []cmdItem, isTx bool) []Value {

@@ -21,7 +21,7 @@ func suite41Fswalk() ChallengeSuite {
 		HostTier:        "L1",
 		HarnessMode:     "fs-sandbox",
 		DesignPressures: []string{"DP-07", "DP-13"},
-		Reuses:          []int{1, 2, 5, 6, 7, 12, 31, 32},
+		Reuses:          []int{6, 7, 12, 31, 32},
 		Cases:           buildCases41Fswalk,
 	}
 }

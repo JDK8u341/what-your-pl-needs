@@ -82,7 +82,7 @@ Unknown subcommand, missing required flags, mutually exclusive flags, or invalid
 - `--fold` (default `early`) and `--gap` (default `shift`) apply to `--local` resolution (invalid values → exit `2`).
 - **Inputs**:
   - `--epoch <INT64>`: signed 64-bit Unix timestamp in seconds (supports pre-1970 negative epochs, e.g. `-1` → `1969-12-31T23:59:59Z`, and post-2038 epochs evaluated via POSIX TZ footer, e.g. year `2100`). Status is always `"unique"`.
-  - `--rfc3339 <STR>`: strict RFC 3339 timestamp with `Z`/`z` or `[+-]HH:MM` offset (fractional seconds `.sss...` ignored/truncated toward zero to whole seconds; invalid date/time/offset → exit `1`). Converts instant to target TZ; status is `"unique"`.
+  - `--rfc3339 <STR>`: strict RFC 3339 timestamp with `Z`/`z` or `[+-]HH:MM` offset (truncate the signed Unix instant toward zero to whole seconds after applying the timezone offset, e.g. `1969-12-31T23:59:59.5Z` → epoch `0`, but `1969-12-31T23:59:59.0Z` → epoch `-1`; invalid date/time/offset → exit `1`). Converts instant to target TZ; status is `"unique"`.
   - `--local <YYYY-MM-DDTHH:MM:SS>`: naive wall-clock time in the target TZ (invalid calendar date/time → exit `1`). Resolves against timezone intervals:
     - **Unique wall time** (1 matching UTC instant): `status = "unique"`.
     - **Fall-back fold** (2 matching UTC instants `e_early < e_late`):
