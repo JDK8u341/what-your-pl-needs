@@ -148,7 +148,9 @@ FUNCTION padded_block_size(size: u64) -> u64:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stream_16mb_tar` | Create, `verify`, and `extract-one` a 16 MiB binary payload `.tar` | Exact SHA-256 payload match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-05`, `DP-06` (streaming 512B chunks, zero whole-archive RAM load) |
+| `stress_stream_16mb_create` | Create a USTAR archive from a 16 MiB binary payload | Exact SHA-256 payload match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-05`, `DP-06` (streaming 512B chunks, zero whole-archive RAM load) |
+| `stress_stream_16mb_verify` | Verify 16 MiB USTAR archive via stdin | Exact SHA-256 payload match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-05`, `DP-06` (streaming 512B chunks, zero whole-archive RAM load) |
+| `stress_stream_16mb_extract_one` | Extract a 16 MiB archive payload via extract-one | Exact SHA-256 payload match, `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-05`, `DP-06` (streaming 512B chunks, zero whole-archive RAM load) |
 | `stress_scaling_entries` | `create` + `list` + `verify` over $N = 100$ vs $10N = 1{,}000$ files | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-01`, `DP-05` |
 
 ---

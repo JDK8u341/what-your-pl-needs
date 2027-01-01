@@ -158,7 +158,7 @@ FUNCTION read_next_record(reader, delim: byte) -> Result<Option<Array<String>>, 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_select_40mb` | 40 MB CSV (~400,000 rows, including multi-line quoted cells) → `select` | `PeakRSS <= M_base + 24 MB`, exact output hash, timeout `30s` | `DP-06` (constant-memory streaming state machine) |
+| `stress_select_40mb` | 40 MB CSV (~400,000 rows, including multi-line quoted cells) → `select` | `PeakRSS <= M_base + 24 MiB`, exact output hash, timeout `30s` | `DP-06` (constant-memory streaming state machine) |
 | `stress_hash_join_40k` | Join two 40,000-row CSVs (`N=4k` vs `10N=40k`) | Exact row count & sample checksum, `ScalingRatio <= 18.0`, timeout `30s` | `DP-01` (kills $O(n \cdot m)$ nested-loop join) |
 
 ---

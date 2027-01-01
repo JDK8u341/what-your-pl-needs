@@ -151,7 +151,8 @@ FUNCTION lz77_emit_block(data, start, end) -> Array<Token>:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_stream_4mb` | Stream-decompress a 4 MB Gzip file (`M_base + 24 MiB` RSS check) + compress/decompress scaling on `N=400 KB` vs `10N=4 MB` structured data | Exact SHA/bytes, `PeakRSS <= M_base + 24 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-12` |
+| `stress_stream_4mb_decompress` | Stream-decompress N=400 KB vs 10N=4 MB structured data | Exact SHA/bytes, `PeakRSS <= M_base + 24 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-12` |
+| `stress_compress_4mb_scaling` | Compress structured data at level 6 N=400 KB vs 10N=4 MB | Exact SHA/bytes, `PeakRSS <= M_base + 24 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-06`, `DP-12` |
 
 ---
 

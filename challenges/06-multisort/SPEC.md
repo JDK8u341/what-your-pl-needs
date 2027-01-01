@@ -148,7 +148,7 @@ sorted = merge_sort_stable(records, compare_records)
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_quicksort_killers` | 150,000 rows: organ-pipe (`1..75000..1`) + 50% equal keys with stability tags | Exact sorted + stability verified, `PeakRSS <= M_base + 64 MB`, timeout `30s` | `DP-01` (kills naive $O(n^2)$ quicksort & unstable sorts) |
+| `stress_quicksort_killers` | 150,000 rows: organ-pipe (`1..75000..1`) + 50% equal keys with stability tags | Exact sorted + stability verified, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-01` (kills naive $O(n^2)$ quicksort & unstable sorts) |
 | `stress_scaling` | $N = 15{,}000$ vs $10N = 150{,}000$ multi-key rows | `ScalingRatio <= 25.0`, timeout `30s` | `DP-01` ($O(n \log n)$ verification across GC/L3-cache cliffs; kills $O(n^2)$ ~100×) |
 
 ---

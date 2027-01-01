@@ -169,7 +169,7 @@ FUNCTION finish(st: DecoderState, out, stats):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_rss_32mb` | 32 MB mixed valid UTF-8 + injected invalid bytes | `PeakRSS <= M_base + 24 MB`, timeout `30s` | `DP-06` (streaming bounded RAM) |
+| `stress_rss_32mb` | 32 MB mixed valid UTF-8 + injected invalid bytes | `PeakRSS <= M_base + 24 MiB`, timeout `30s` | `DP-06` (streaming bounded RAM) |
 | `stress_scaling` | $N = 1\text{ MB}$ vs $10N = 10\text{ MB}$ UTF-8 stream | `ScalingRatio <= 15.0`, timeout `30s` | `DP-01` & `DP-02` (linear decoding) |
 
 ---

@@ -209,9 +209,10 @@ FUNCTION compare_utf16_units(a: String, b: String) -> int:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_deep_nesting_2500` | 2,500-deep nested `[[[...1...]]]` AND 2,500-deep `{"a":{"a":...}}` through `canonical` | Exact match, exit `0`, `PeakRSS <= M_base + 32 MB`, timeout `15s` | `DP-03` (proves explicit-stack parser & serializer, zero stack overflow!) |
+| `stress_deep_nesting_2500_arr` | 2,500-deep nested arrays through canonical | Exact match, exit `0`, `PeakRSS <= M_base + 32 MiB`, timeout `15s` | `DP-03` (proves explicit-stack parser & serializer, zero stack overflow!) |
+| `stress_deep_nesting_2500_obj` | 2,500-deep nested objects through canonical | Exact match, exit `0`, `PeakRSS <= M_base + 32 MiB`, timeout `15s` | `DP-03` (proves explicit-stack parser & serializer, zero stack overflow!) |
 | `stress_dos_100k_brackets` | 100,000 consecutive `[` bytes (`JSONTestSuite` `n_structure_100000_opening_arrays`) | Clean exit `1` + non-empty `stderr`, timeout `10s` | `DP-03` (depth-guard DoS resilience) |
-| `stress_scaling_objects` | JSON array of $N = 5{,}000$ vs $10N = 50{,}000$ multi-field objects via `canonical` | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 96 MB`, timeout `30s` | `DP-01`, `DP-12` |
+| `stress_scaling_objects` | JSON array of $N = 5{,}000$ vs $10N = 50{,}000$ multi-field objects via `canonical` | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 96 MiB`, timeout `30s` | `DP-01`, `DP-12` |
 
 ---
 

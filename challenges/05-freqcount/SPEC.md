@@ -159,7 +159,7 @@ FOR i FROM 0 TO limit - 1:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_100k_keys` | 400,000 lines with 100,000 unique keys + 50,000 prefix-similar adversarial keys (`user_000001`..), `--top 50` | Exact Top-50 match, `PeakRSS <= M_base + 64 MB`, timeout `30s` | `DP-01` & `DP-12` (kills linear-scan maps & poor hash clustering) |
+| `stress_100k_keys` | 400,000 lines with 100,000 unique keys + 50,000 prefix-similar adversarial keys (`user_000001`..), `--top 50` | Exact Top-50 match, `PeakRSS <= M_base + 64 MiB`, timeout `30s` | `DP-01` & `DP-12` (kills linear-scan maps & poor hash clustering) |
 | `stress_scaling` | $N = 10{,}000$ unique keys vs $10N = 100{,}000$ unique keys | `ScalingRatio <= 18.0`, timeout `30s` | `DP-01` (verifies $O(n \log n)$ / $O(n)$ scaling) |
 
 ---

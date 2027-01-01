@@ -189,7 +189,8 @@ FUNCTION build_canonical_codes(lengths: Array<u8>, max_bits: int) -> Result<Arra
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_bitpack_and_huffman` | (a) `varint-enc`+`varint-dec` on `N=20,000` vs `10N=200,000` 64-bit integers; (b) `huff-enc`+`huff-dec` on `N=100 KB` vs `10N=1 MB` skewed text | Exact round-trip, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-08`, `DP-12` |
+| `stress_varint_scaling` | Varint encode/decode N=20,000 vs 10N=200,000 64-bit integers | Exact round-trip, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-08`, `DP-12` |
+| `stress_huffman_scaling` | Huffman encode/decode N=100 KB vs 10N=1 MB skewed text | Exact round-trip, `PeakRSS <= M_base + 32 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-05`, `DP-08`, `DP-12` |
 
 ---
 

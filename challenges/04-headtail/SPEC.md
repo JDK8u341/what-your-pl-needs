@@ -162,7 +162,8 @@ FOR arg IN files:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_tail_pipe_50mb` | 50 MB non-seekable `stdin` (~1,000,000 lines) → `tail -n 20` and `tail -c 4096` | `PeakRSS <= M_base + 24 MB`, exact output, timeout `30s` | `DP-06` (proves $O(K)$ ring buffer) |
+| `stress_tail_pipe_50mb_lines` | 50 MB non-seekable stdin (~1,000,000 lines), tail -n 20 | `PeakRSS <= M_base + 24 MiB`, exact output, timeout `30s` | `DP-06` (proves $O(K)$ ring buffer) |
+| `stress_tail_pipe_50mb_bytes` | 50 MB non-seekable stdin, tail -c 4096 | `PeakRSS <= M_base + 24 MiB`, exact output, timeout `30s` | `DP-06` (proves $O(K)$ ring buffer) |
 | `stress_fd_1200_files` | `head -n 1` over 1,200 sequential files in sandbox dir | Exit `0`, exact 1,200 headers/lines, timeout `30s` | `DP-07` (catches FD leaks & lazy GC finalizers across Windows/Unix) |
 
 ---

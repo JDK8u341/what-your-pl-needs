@@ -196,8 +196,8 @@ FUNCTION validate_node(root_schema, schema_node, schema_ptr, inst, inst_ptr, act
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_recursive_tree_1500` | 1,500-deep recursive linked-list JSON validated against `$defs/node` schema with an invalid leaf at depth 1,500 | Pinpoints exact depth-1500 `instanceLocation`, `PeakRSS <= M_base + 48 MB`, timeout `15s` | `DP-03`, `DP-13` |
-| `stress_scaling_20k_records` | Array of $N = 2{,}000$ vs $10N = 20{,}000$ objects validated against multi-keyword schema (`allOf`, `if/then/else`, `required`, `enum`, `properties`, `additionalProperties`) | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 96 MB`, timeout `30s` | `DP-01`, `DP-04` |
+| `stress_recursive_tree_1500` | 1,500-deep recursive linked-list JSON validated against `$defs/node` schema with an invalid leaf at depth 1,500 | Pinpoints exact depth-1500 `instanceLocation`, `PeakRSS <= M_base + 48 MiB`, timeout `15s` | `DP-03`, `DP-13` |
+| `stress_scaling_20k_records` | Array of $N = 2{,}000$ vs $10N = 20{,}000$ objects validated against multi-keyword schema (`allOf`, `if/then/else`, `required`, `enum`, `properties`, `additionalProperties`) | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 96 MiB`, timeout `30s` | `DP-01`, `DP-04` |
 
 ---
 

@@ -153,8 +153,8 @@ FUNCTION parse_pointer(ptr: String) -> Result<List<String>, Error>:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_atomic_20k_rollback` | 20,000-node JSON document + 50-op patch failing at op #50 (`--in-place`) | File byte-for-byte unchanged, exit `1`, `PeakRSS <= M_base + 48 MB`, timeout `15s` | `DP-04`, `DP-13` |
-| `stress_scaling_ops` | Applying $N = 1{,}000$ vs $10N = 10{,}000$ `add`/`replace`/`test` ops on an object document | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 48 MB`, timeout `30s` | `DP-01`, `DP-13` |
+| `stress_atomic_20k_rollback` | 20,000-node JSON document + 50-op patch failing at op #50 (`--in-place`) | File byte-for-byte unchanged, exit `1`, `PeakRSS <= M_base + 48 MiB`, timeout `15s` | `DP-04`, `DP-13` |
+| `stress_scaling_ops` | Applying $N = 1{,}000$ vs $10N = 10{,}000$ `add`/`replace`/`test` ops on an object document | `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 48 MiB`, timeout `30s` | `DP-01`, `DP-13` |
 
 ---
 

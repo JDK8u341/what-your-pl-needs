@@ -123,7 +123,7 @@ FUNCTION apply_swim_update(u):
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_25node_partition_and_churn` | 25-node cluster, 100 ms simulated link latency, periodic asymmetric partition Nemesis, `N = 20` vs `10N = 200` `broadcast` operations | **100% delivery** (0 lost messages), **`< 30 msgs/op`** average inter-node message count, median convergence `< 600 ms`, `PeakRSS <= M_base + 32 MiB`/node, `ScalingRatio <= 25.0`, timeout `45s` | `DP-01`, `DP-09`, `DP-10` |
+| `stress_25node_partition_and_churn` | 25-node cluster, 100 ms simulated link latency, periodic asymmetric partition Nemesis, `N = 20` vs `10N = 200` `broadcast` operations | **100% delivery** (0 lost messages), **`< 30 msgs/op`** average inter-node message count on the 200-op workload (20-op baseline measures correctness and scaling; fixed heartbeat cost is not amortized at that size), median post-heal convergence `< 600 ms`, `PeakRSS <= M_base + 32 MiB`/node, `ScalingRatio <= 25.0`, timeout `45s` | `DP-01`, `DP-09`, `DP-10` |
 
 ---
 
