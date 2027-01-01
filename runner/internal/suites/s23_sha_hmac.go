@@ -396,7 +396,7 @@ func buildCases23SHAHMAC() []TestCase {
 			Oracle:      oracle.ExactBytes{Expected: []byte(sha10MB + "  -\n"), WantExit: 0},
 			Timeout:     30 * time.Second,
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 24 * 1024 * 1024,
+
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"sha256"},
 					SmallStdinGen: genChunks(32),

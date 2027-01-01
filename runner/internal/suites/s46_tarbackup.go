@@ -312,6 +312,10 @@ func makeBackupStreamingRun(totalBytes int, keyHex string) func(CustomRunContext
 		}
 		_ = f2.Close()
 
+		wantRoot, err := fixtureTreeRoot(src)
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
 		arc := filepath.Join(ctx.WorkDir, fmt.Sprintf("bk_%d.enc", totalBytes))
 		man := filepath.Join(ctx.WorkDir, fmt.Sprintf("bk_%d.man.json", totalBytes))
 		r1 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--src", src, "--out", arc, "--manifest", man, "--encrypt", "--key", keyHex), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
@@ -319,7 +323,9 @@ func makeBackupStreamingRun(totalBytes int, keyHex string) func(CustomRunContext
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("create %d exit=%d stderr=%s", totalBytes, r1.ExitCode, r1.Stderr), ExitCode: r1.ExitCode, Duration: r1.Duration, PeakRSSBytes: r1.PeakRSSBytes}
 		}
 		var m1 map[string]any
-		_ = json.Unmarshal(r1.Stdout, &m1)
+		if json.Unmarshal(r1.Stdout, &m1) != nil || m1["merkle_root"] != wantRoot {
+			return CustomRunResult{Message: "create root differs from input tree"}
+		}
 
 		rv := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "verify", "--archive", arc, "--manifest", man, "--key", keyHex), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 		if rv.ExitCode != 0 {
@@ -331,8 +337,8 @@ func makeBackupStreamingRun(totalBytes int, keyHex string) func(CustomRunContext
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("restore %d failed: %s", totalBytes, r2.Stderr), ExitCode: r2.ExitCode, Duration: r1.Duration + rv.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, r2.PeakRSSBytes)}
 		}
 		var m2 map[string]any
-		_ = json.Unmarshal(r2.Stdout, &m2)
-		if m2["merkle_root"] != m1["merkle_root"] {
+		actualRoot, rootErr := fixtureTreeRoot(dest)
+		if json.Unmarshal(r2.Stdout, &m2) != nil || m2["merkle_root"] != wantRoot || rootErr != nil || actualRoot != wantRoot {
 			return CustomRunResult{Passed: false, Message: "streaming restore merkle mismatch"}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: r1.Duration + rv.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, maxU64(rv.PeakRSSBytes, r2.PeakRSSBytes))}

@@ -1,7 +1,6 @@
 package suites
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -91,12 +90,8 @@ func buildCases47WalKV() []TestCase {
 				if rc.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("compact exit=%d stderr=%s", rc.ExitCode, rc.Stderr)}
 				}
-				var cm map[string]any
-				_ = json.Unmarshal(rc.Stdout, &cm)
-				before := cm["before_bytes"].(float64)
-				after := cm["after_bytes"].(float64)
-				if after > 0.40*before {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected >=60%% compaction shrinkage: before=%.0f after=%.0f", before, after)}
+				if !validCompaction(rc.Stdout, len(expected), 0.40) {
+					return CustomRunResult{Message: "incorrect live_keys or compaction shrinkage"}
 				}
 				hints, _ := filepath.Glob(filepath.Join(db, "*.hint"))
 				if len(hints) == 0 {
@@ -107,9 +102,17 @@ func buildCases47WalKV() []TestCase {
 				if rs.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: "scan-prefix after compact failed"}
 				}
-				lines := strings.Split(strings.TrimSuffix(string(rs.Stdout), "\n"), "\n")
-				if len(lines) != len(expected) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("live keys after compact=%d want=%d", len(lines), len(expected))}
+				keys := make([]string, 0, len(expected))
+				for k := range expected {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				var want bytes.Buffer
+				for _, k := range keys {
+					fmt.Fprintf(&want, "%s\t%s\n", k, expected[k])
+				}
+				if !bytes.Equal(rs.Stdout, want.Bytes()) {
+					return CustomRunResult{Message: "wrong sorted live key/value pairs after compact and reload"}
 				}
 				return CustomRunResult{Passed: true, Duration: rb.Duration + rc.Duration + rs.Duration, PeakRSSBytes: maxU64(rb.PeakRSSBytes, rc.PeakRSSBytes)}
 			},
@@ -290,34 +293,35 @@ func makeWALStressRun(n int) func(CustomRunContext) CustomRunResult {
 		if rc.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("wal compact %d failed: %s", n, rc.Stderr)}
 		}
-		var cm map[string]any
-		_ = json.Unmarshal(rc.Stdout, &cm)
-		if cm["after_bytes"].(float64) > 0.45*cm["before_bytes"].(float64) {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("wal compact shrinkage insufficient: %v", cm)}
+		if !validCompaction(rc.Stdout, distinct, 0.45) {
+			return CustomRunResult{Message: "incorrect live_keys or compaction shrinkage"}
 		}
-
-		var getBatch bytes.Buffer
+		var getBatch, wantReads bytes.Buffer
 		reads := 1000
 		if n < 1000 {
 			reads = 100
 		}
 		for i := 0; i < reads; i++ {
+			latest := n - 1 - (n-1-i%distinct)%distinct
+			fmt.Fprintf(&wantReads, "VAL v_%06d_payload_0123456789abcdef\n", latest)
 			fmt.Fprintf(&getBatch, "GET k%05d\n", i%distinct)
 		}
 		rg := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "--dir", db, "batch"), ctx.WorkDir, ctx.Env, getBatch.Bytes(), ctx.Timeout)
 		if rg.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: "read batch failed"}
 		}
-		sc := bufio.NewScanner(bytes.NewReader(rg.Stdout))
-		lines := 0
-		for sc.Scan() {
-			if strings.HasPrefix(sc.Text(), "VAL ") {
-				lines++
-			}
-		}
-		if lines != reads {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected %d VAL lines, got %d", reads, lines)}
+		if !bytes.Equal(rg.Stdout, wantReads.Bytes()) {
+			return CustomRunResult{Message: "reads after compaction returned incorrect values"}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: rb.Duration + rc.Duration + rg.Duration, PeakRSSBytes: maxU64(rb.PeakRSSBytes, maxU64(rc.PeakRSSBytes, rg.PeakRSSBytes))}
 	}
+}
+
+func validCompaction(data []byte, keys int, ratio float64) bool {
+	var report struct {
+		Before int64 `json:"before_bytes"`
+		After  int64 `json:"after_bytes"`
+		Live   int   `json:"live_keys"`
+	}
+	return json.Unmarshal(data, &report) == nil && report.Live == keys && report.Before > 0 && report.After > 0 && float64(report.After) <= float64(report.Before)*ratio
 }

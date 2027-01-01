@@ -54,7 +54,7 @@ Invalid flags or missing `--db` → diagnostic to `stderr`, exit `2`.
   - Empty batch `[]` → single error response `{"jsonrpc":"2.0","error":{"code":-32600,"message":"..."},"id":null}`.
   - Non-empty batch → evaluate each element (notifications produce no element in output array; invalid elements produce error objects with `"id": null`). If ALL elements are valid notifications, emit **nothing**; otherwise emit a single framed JSON array containing all non-notification responses.
 - **Exposed RPC Methods** (accepting either named object params or positional array params):
-  - `rpc.echo`: returns `params` verbatim (or `{"echo": params}`? Standard: return `params` directly if provided, or `null`).
+  - `rpc.echo`: returns the JSON value of `params` directly if provided, or `null` when omitted.
   - `kv.put` (`{"key": "<str>", "value": "<str>"}` or `[key, value]`): writes to `#47 walx` and returns `{"ok": true}`.
   - `kv.get` (`{"key": "<str>"}` or `[key]`): returns `{"found": true, "value": "<str>"}` or `{"found": false, "value": null}`.
   - `kv.del` (`{"key": "<str>"}` or `[key]`): deletes from `#47 walx` and returns `{"ok": true}`.
@@ -124,7 +124,7 @@ FUNCTION serve_loop(stdin_r, stdout_w, db, max_bytes):
 | `smoke` | `jsonrpc_kv_lifecycle_and_restart` | Sends framed `kv.put`, `kv.get`, `kv.del`, `kv.compact`, `rpc.shutdown`; restarts `serve` on same `--db` and verifies persisted keys survive | `AllOf` (`ExitCode(0)` + `CustomFunc` JSON-RPC responses) |
 | `conformance` | `jsonrpc20_spec_errors_notifications_batches` | Verifies positional & named params, silent notifications (`0` bytes emitted), mixed valid/error batch array, all-notification silent batch, empty batch (`-32600`), and `-32700` / `-32600` / `-32601` / `-32602` codes | `CustomFunc` |
 | `adversarial` | `one_byte_drip_utf8_and_coalesced_half_close` | Sends a multi-byte UTF-8 / Emoji (`"café🚀"`) JSON-RPC frame **1 byte per write** (verifying byte-count `Content-Length`), followed by **10 complete frames coalesced into a single `write()`** and immediate `stdin` EOF → all 11 responses arrive intact and server exits `0` | `AllOf` (`ExitCode(0)` + `CustomFunc` 11 responses) |
-| `adversarial` | `truncated_frame_and_oversized_length` | Truncated body before EOF or `Content-Length` exceeding `--max-frame-bytes` → exits `1` cleanly releasing WAL `LOCK` | `ExitAndNonEmptyStderr` |
+| `adversarial` | `truncated_frame_and_oversized_length` | EOF in a truncated frame, including an oversized length with an incomplete body, → exits `1` cleanly releasing WAL `LOCK` | `ExitAndNonEmptyStderr` |
 
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |

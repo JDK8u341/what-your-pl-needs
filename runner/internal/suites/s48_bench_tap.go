@@ -65,6 +65,11 @@ int main(int argc, char **argv) {
         printf("bad <tag> & \"quote\" 'apos' here\n");
         return 1;
     }
+    if (strcmp(argv[1], "heavy") == 0) {
+        char b[8192]; memset(b,'x',sizeof(b));
+        for (int i=0;i<16;i++) { if(fwrite(b,1,sizeof(b),stdout)!=sizeof(b) || fwrite(b,1,sizeof(b),stderr)!=sizeof(b)) return 3; }
+        return 0;
+    }
     if (strcmp(argv[1], "spin") == 0) {
         while (1) { sleep_ms(100); }
         return 0;
@@ -288,15 +293,17 @@ func makeBenchSuiteScalingRun(n int) func(CustomRunContext) CustomRunResult {
 		}
 		h := tomlEscPath(helper)
 		var b strings.Builder
-		b.WriteString("timeout_ms = 500\n")
+		b.WriteString("timeout_ms = 300\n")
+		modes := []string{"tap_ok", "tap_skip", "xml_chars", "spin", "heavy"}
+		want := make(map[string]string, n)
 		for i := 0; i < n; i++ {
-			mode := "tap_ok"
-			if i%5 == 1 {
-				mode = "tap_skip"
-			} else if i%5 == 2 {
-				mode = "xml_chars"
+			name := fmt.Sprintf("case_%03d", i)
+			mode := "exit"
+			if i%5 < 2 {
+				mode = "tap"
 			}
-			fmt.Fprintf(&b, "[[tests]]\nname = \"case_%03d\"\ncmd = [\"%s\", \"%s\"]\n\n", i, h, mode)
+			want[name] = []string{"passed", "skipped", "failed", "timeout", "passed"}[i%5]
+			fmt.Fprintf(&b, "[[tests]]\nname = %q\ncmd = [\"%s\", %q]\nmode = %q\n\n", name, h, modes[i%5], mode)
 		}
 		suiteP := filepath.Join(ctx.WorkDir, fmt.Sprintf("s_%d.toml", n))
 		junitP := filepath.Join(ctx.WorkDir, fmt.Sprintf("j_%d.xml", n))
@@ -307,12 +314,68 @@ func makeBenchSuiteScalingRun(n int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1 (xml_chars fails), got %d stderr=%s", res.ExitCode, res.Stderr), ExitCode: res.ExitCode, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 		}
 		xmlB, _ := os.ReadFile(junitP)
-		var parsed struct {
-			Tests int `xml:"tests,attr"`
-		}
-		if err := xml.Unmarshal(xmlB, &parsed); err != nil || parsed.Tests != n {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("invalid junit %d: %v", n, err)}
+		if err := verifyBenchSuiteReports(res.Stdout, xmlB, want); err != nil {
+			return CustomRunResult{Message: err.Error()}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 1, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 	}
+}
+
+func verifyBenchSuiteReports(data, doc []byte, want map[string]string) error {
+	var rep struct {
+		Total, Passed, Failed, Skipped, Timeout, Crashed *int
+		Cases                                            []struct {
+			Name, Status string
+			Code         *int     `json:"exit_code"`
+			Duration     *float64 `json:"duration_ms"`
+		}
+	}
+	counts := map[string]int{}
+	for _, status := range want {
+		counts[status]++
+	}
+	if err := json.Unmarshal(data, &rep); err != nil {
+		return err
+	}
+	eq := func(p *int, n int) bool { return p != nil && *p == n }
+	if !eq(rep.Total, len(want)) || !eq(rep.Passed, counts["passed"]) || !eq(rep.Failed, counts["failed"]) || !eq(rep.Skipped, counts["skipped"]) || !eq(rep.Timeout, counts["timeout"]) || !eq(rep.Crashed, counts["crashed"]) || len(rep.Cases) != len(want) {
+		return fmt.Errorf("wrong JSON case counts")
+	}
+	seen := map[string]bool{}
+	for _, c := range rep.Cases {
+		st, ok := want[c.Name]
+		if !ok || seen[c.Name] || c.Status != st || c.Code == nil || c.Duration == nil || *c.Duration < 0 {
+			return fmt.Errorf("wrong case report for %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	var x struct {
+		XMLName xml.Name `xml:"testsuite"`
+		Tests   *int     `xml:"tests,attr"`
+		Fails   *int     `xml:"failures,attr"`
+		Errors  *int     `xml:"errors,attr"`
+		Skips   *int     `xml:"skipped,attr"`
+		Cases   []struct {
+			Name    string    `xml:"name,attr"`
+			Time    *float64  `xml:"time,attr"`
+			Failure *struct{} `xml:"failure"`
+			Error   *struct{} `xml:"error"`
+			Skip    *struct{} `xml:"skipped"`
+		} `xml:"testcase"`
+	}
+	if err := xml.Unmarshal(doc, &x); err != nil {
+		return err
+	}
+	if !eq(x.Tests, len(want)) || !eq(x.Fails, counts["failed"]) || !eq(x.Errors, counts["crashed"]+counts["timeout"]) || !eq(x.Skips, counts["skipped"]) || len(x.Cases) != len(want) {
+		return fmt.Errorf("wrong JUnit case counts")
+	}
+	seen = map[string]bool{}
+	for _, c := range x.Cases {
+		st, ok := want[c.Name]
+		if !ok || seen[c.Name] || c.Time == nil || *c.Time < 0 || (c.Failure != nil) != (st == "failed") || (c.Skip != nil) != (st == "skipped") || (c.Error != nil) != (st == "timeout" || st == "crashed") {
+			return fmt.Errorf("incorrect JUnit case %q", c.Name)
+		}
+		seen[c.Name] = true
+	}
+	return nil
 }

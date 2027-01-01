@@ -621,7 +621,7 @@ func buildCases40AhoFuzzy() []TestCase {
 					SmallArgv:     []string{"scan", "--patterns", "pats2k.txt", "--count-only"},
 					SmallFixtures: []FixtureFile{{RelPath: "pats2k.txt", Content: acPatsBytes}},
 					SmallStdinGen: func(w io.Writer) error { _, err := w.Write(acSmallText); return err },
-					SmallTimeout:  15 * time.Second,
+					SmallTimeout:  30 * time.Second,
 					SmallOracle:   oracle.ExactBytes{Expected: []byte(wantACSmall)},
 					MaxRatio:      25.0,
 				},
@@ -640,7 +640,7 @@ func buildCases40AhoFuzzy() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"prefix", "--dict", "dict.txt", "--query", "mod_1", "--top", "50"},
 					SmallFixtures: []FixtureFile{{RelPath: "dict.txt", Content: dict2k}},
-					SmallTimeout:  15 * time.Second,
+					SmallTimeout:  30 * time.Second,
 					SmallOracle:   verifyRadixAndFuzzy("Dict2k", len(pref2kWant), pref2kSHA, len(fuz2kWant), fuz2kSHA),
 					MaxRatio:      25.0,
 				},

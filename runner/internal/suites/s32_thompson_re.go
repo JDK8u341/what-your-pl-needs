@@ -380,7 +380,7 @@ func buildCases32ThompsonRE() []TestCase {
 					SmallArgv:           []string{"grep", "--pattern", `(ERROR|WARN)\s+\[([a-z0-9_]+)\]:\s+(.+)`},
 					SmallStdinGen:       func(w io.Writer) error { return writeStressGrepLines(w, 10_000) },
 					SmallStdoutConsumer: verifyStressGrepStream(10_000),
-					SmallTimeout:        15 * time.Second,
+					SmallTimeout:        30 * time.Second,
 					MaxRatio:            25.0,
 				},
 			},

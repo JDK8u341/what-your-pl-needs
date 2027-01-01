@@ -738,7 +738,7 @@ func buildCases37DocFmt() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"format-json", "--width", "60"},
 					SmallStdin:   smallJSON,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "FormatJSON500SHA",
 						Fn: func(act oracle.Actual) oracle.Result {

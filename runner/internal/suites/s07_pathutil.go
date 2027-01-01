@@ -2,6 +2,7 @@ package suites
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -315,14 +316,18 @@ func buildCases07PathUtil() []TestCase {
 		},
 	)
 
-	// Gate 2 Stress: 4,000 alternating "d/../" segments (20,000 chars: safely within Windows'
-	// 32,767-char CreateProcessW command-line limit while catching O(n^2) re-slicing).
-	deepDots := "/" + strings.Repeat("d/../", 4000) + "leaf"
+	// A full 100,006-byte operand fits POSIX hosts; CreateProcessW limits
+	// the entire Windows command line to 32,767 UTF-16 code units.
+	pairs := 20_000
+	if runtime.GOOS == "windows" {
+		pairs = 4_000
+	}
+	deepDots := "/" + strings.Repeat("d/../", pairs) + "leaf"
 	cases = append(cases,
 		TestCase{
 			Name:        "stress_deep_dot_segments_norm",
 			Category:    CategoryStress,
-			Description: "norm over 4,000 alternating d/../ segments without O(n^2) slowdown",
+			Description: "norm over deep alternating d/../ segments without O(n^2) slowdown",
 			Argv:        []string{"norm", deepDots},
 			Oracle:      oracle.ExactBytes{Expected: []byte("/leaf\n"), WantExit: 0},
 			Timeout:     10 * time.Second,
@@ -333,7 +338,7 @@ func buildCases07PathUtil() []TestCase {
 		TestCase{
 			Name:        "stress_deep_dot_segments_resolve",
 			Category:    CategoryStress,
-			Description: "url-resolve remove_dot_segments over 4,000 alternating d/../ segments",
+			Description: "url-resolve remove_dot_segments over deep alternating d/../ segments",
 			Argv:        []string{"url-resolve", "http://example.com/base/dir", deepDots},
 			Oracle:      oracle.ExactBytes{Expected: []byte("http://example.com/leaf\n"), WantExit: 0},
 			Timeout:     10 * time.Second,

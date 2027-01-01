@@ -181,30 +181,26 @@ func buildCases12CLISpec() []TestCase {
 				if act.ExitCode != 0 {
 					return oracle.Result{Passed: false, Message: fmt.Sprintf("want exit 0, got %d", act.ExitCode), Actual: string(act.Stderr)}
 				}
-				var doc struct {
-					OK          bool                       `json:"ok"`
-					Flags       map[string]json.RawMessage `json:"flags"`
-					Sources     map[string]string          `json:"sources"`
-					Positionals map[string]json.RawMessage `json:"positionals"`
+				flags := map[string]any{}
+				sources := map[string]string{}
+				for i := 0; i < 199; i++ {
+					k := fmt.Sprintf("flag_%03d", i)
+					flags[k] = i
+					sources[k] = "default"
 				}
-				if err := json.Unmarshal(act.Stdout, &doc); err != nil {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("invalid json: %v", err), Actual: string(act.Stdout)}
+				verbose := make([]bool, half)
+				items := make([]string, half)
+				for i := range verbose {
+					verbose[i] = true
+					items[i] = fmt.Sprintf("a%03d", i)
 				}
-				if !doc.OK || doc.Sources["verbose"] != "cli" {
-					return oracle.Result{Passed: false, Message: "unexpected ok/source", Actual: string(act.Stdout)}
+				flags["verbose"] = verbose
+				sources["verbose"] = "cli"
+				want, err := json.Marshal(map[string]any{"ok": true, "command": []string{"big"}, "flags": flags, "sources": sources, "positionals": map[string]any{"items": items}})
+				if err != nil {
+					return oracle.Result{Message: err.Error()}
 				}
-				var verb []bool
-				if err := json.Unmarshal(doc.Flags["verbose"], &verb); err != nil || len(verb) != half {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("verbose len = %d, want %d", len(verb), half)}
-				}
-				var items []string
-				if err := json.Unmarshal(doc.Positionals["items"], &items); err != nil || len(items) != half {
-					return oracle.Result{Passed: false, Message: fmt.Sprintf("items len = %d, want %d", len(items), half)}
-				}
-				if items[0] != "a000" || items[half-1] != fmt.Sprintf("a%03d", half-1) {
-					return oracle.Result{Passed: false, Message: "positional boundary value mismatch"}
-				}
-				return oracle.Result{Passed: true, Message: "ok"}
+				return (oracle.CanonicalJSON{ExpectedJSON: string(want), WantExit: 0}).Verify(act)
 			},
 		}
 	}

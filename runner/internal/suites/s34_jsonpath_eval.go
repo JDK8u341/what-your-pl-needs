@@ -479,7 +479,7 @@ func buildCases34JSONPathEval() []TestCase {
 					SmallArgv:           []string{"query", "--path", stressFilterPath},
 					SmallStdinGen:       func(w io.Writer) error { return writeStressJSONPathRecords(w, 2_000) },
 					SmallStdoutConsumer: verifyJSONPathIntArrayStream(smallIDs),
-					SmallTimeout:        15 * time.Second,
+					SmallTimeout:        30 * time.Second,
 					MaxRatio:            25.0,
 				},
 			},

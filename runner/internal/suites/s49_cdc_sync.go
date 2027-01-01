@@ -260,12 +260,18 @@ func makeCDCScalingRun(sz int) func(CustomRunContext) CustomRunResult {
 		if rd.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc delta %d exit=%d err=%s", sz, rd.ExitCode, rd.Stderr), ExitCode: rd.ExitCode, Duration: rd.Duration, PeakRSSBytes: rd.PeakRSSBytes}
 		}
-		var dm map[string]any
-		_ = json.Unmarshal(rd.Stdout, &dm)
-		if dm["reuse_ratio"].(float64) < 0.90 || dm["delta_bytes"].(float64) >= 0.15*float64(len(edited)) {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc metrics out of spec: %v", dm)}
+		var dm struct {
+			Old     int64   `json:"old_size"`
+			New     int64   `json:"new_size"`
+			Reused  int64   `json:"reused_bytes"`
+			Literal int64   `json:"literal_bytes"`
+			Ratio   float64 `json:"reuse_ratio"`
+			Delta   int64   `json:"delta_bytes"`
 		}
-
+		st, err := os.Stat(delP)
+		if json.Unmarshal(rd.Stdout, &dm) != nil || err != nil || dm.Delta != st.Size() || dm.Old != int64(len(orig)) || dm.New != int64(len(edited)) || dm.Reused < 0 || dm.Literal < 0 || dm.Reused+dm.Literal != dm.New || dm.Ratio < 0.90 || dm.Ratio > 1 || float64(dm.Reused) < 0.9*float64(dm.New) || float64(dm.Delta) >= 0.15*float64(dm.New) {
+			return CustomRunResult{Message: "incorrect delta artifact size or reuse metrics"}
+		}
 		ra := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "apply", "--old", oldP, "--delta", delP, "--out", outP), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 		if ra.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("cdc apply %d failed: %s", sz, ra.Stderr)}
@@ -273,7 +279,8 @@ func makeCDCScalingRun(sz int) func(CustomRunContext) CustomRunResult {
 		wantSum := sha256.Sum256(edited)
 		var am map[string]any
 		_ = json.Unmarshal(ra.Stdout, &am)
-		if am["sha256"] != hex.EncodeToString(wantSum[:]) {
+		actual, readErr := os.ReadFile(outP)
+		if readErr != nil || !bytes.Equal(actual, edited) || am["sha256"] != hex.EncodeToString(wantSum[:]) {
 			return CustomRunResult{Passed: false, Message: "cdc apply SHA mismatch"}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: rd.Duration + ra.Duration, PeakRSSBytes: maxU64(rd.PeakRSSBytes, ra.PeakRSSBytes)}

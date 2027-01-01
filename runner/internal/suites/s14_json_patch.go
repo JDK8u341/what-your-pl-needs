@@ -160,8 +160,15 @@ func buildCases14JSONPatch() []TestCase {
 				if len(obj) != half+1 {
 					return oracle.Result{Passed: false, Message: fmt.Sprintf("key count = %d, want %d", len(obj), half+1)}
 				}
-				if obj["k00000"] != 1 || obj[fmt.Sprintf("k%05d", half-1)] != half-1 {
-					return oracle.Result{Passed: false, Message: "spot-check key values mismatch"}
+				if v, ok := obj["base"]; !ok || v != 0 {
+					return oracle.Result{Message: "base missing or altered"}
+				}
+				for i := 0; i < half; i++ {
+					k := fmt.Sprintf("k%05d", i)
+					v, ok := obj[k]
+					if !ok || v != min(i+1, half-1) {
+						return oracle.Result{Message: fmt.Sprintf("incorrect patch result at %s", k)}
+					}
 				}
 				return oracle.Result{Passed: true, Message: "ok"}
 			},

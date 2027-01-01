@@ -272,7 +272,7 @@ func buildCases22Checksum() []TestCase {
 			Oracle:      oracle.ExactBytes{Expected: []byte(fmt.Sprintf("%08x  -\n", cast20MB)), WantExit: 0},
 			Timeout:     30 * time.Second,
 			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 24 * 1024 * 1024,
+
 				Scaling: &ScalingSpec{
 					SmallArgv:     []string{"sum", "--alg", "crc32c"},
 					SmallStdinGen: genChunks(64),

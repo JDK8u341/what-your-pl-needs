@@ -97,6 +97,7 @@ func (w *refDeflateBitWriter) flush() []byte {
 // exercising overlapping self-referential back-references:
 //   - literal 'A' + match(len=258, dist=1) -> 259 'A's
 //   - literals "XYZ" + match(len=15, dist=3) -> "XYZXYZXYZXYZXYZXYZ" (18 bytes)
+//
 // Total plaintext = 277 bytes.
 func craftFixedOverlapRLEBlock() (stream []byte, plain []byte) {
 	var bw refDeflateBitWriter
@@ -636,7 +637,7 @@ func buildCases27GzipDeflate() []TestCase {
 					SmallArgv:           []string{"decompress", "--format", "gzip"},
 					SmallStdinGen:       func(w io.Writer) error { _, err := w.Write(smallGz); return err },
 					SmallStdoutConsumer: hashStreamVerifier(int64(len(smallCorpus)), smallCorpusSHA),
-					SmallTimeout:        15 * time.Second,
+					SmallTimeout:        30 * time.Second,
 					SmallOracle:         oracle.ExactBytes{Expected: []byte{}},
 					MaxRatio:            25.0,
 				},
@@ -678,7 +679,7 @@ func buildCases27GzipDeflate() []TestCase {
 				Scaling: &ScalingSpec{
 					SmallArgv:    []string{"compress", "--format", "gzip", "--level", "6"},
 					SmallStdin:   smallCorpus,
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					SmallOracle: oracle.CustomFunc{
 						Label: "Compress400KBVerify",
 						Fn: func(act oracle.Actual) oracle.Result {

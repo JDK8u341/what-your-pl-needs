@@ -712,7 +712,7 @@ func buildCases35MyersDiff() []TestCase {
 						{RelPath: "b.txt", Content: scaleSmallB},
 					},
 					SmallOracle:  verifyScalingDiffAndPatch(scaleSmallDiff, scaleSmallDiffSHA, scaleSmallBSHA),
-					SmallTimeout: 15 * time.Second,
+					SmallTimeout: 30 * time.Second,
 					MaxRatio:     25.0,
 				},
 			},

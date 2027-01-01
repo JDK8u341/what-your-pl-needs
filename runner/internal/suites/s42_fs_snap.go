@@ -2,10 +2,13 @@ package suites
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -53,15 +56,22 @@ func buildCases42FsSnap() []TestCase {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("bad snap json: %v", err)}
 				}
 				root, _ := m["merkle_root"].(string)
-				if len(root) != 64 || strings.TrimSpace(string(r1.Stdout)) != root {
+				wantRoot, err := fixtureTreeRoot(src)
+				if err != nil || root != wantRoot || string(r1.Stdout) != wantRoot+"\n" {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("invalid merkle_root: file=%q stdout=%q", root, r1.Stdout)}
 				}
 
-				r2 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "verify", "--dir", src, "--snap", snapPath), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-				if r2.ExitCode != 0 || !strings.Contains(string(r2.Stdout), `"ok":true`) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("verify failed: code=%d out=%s err=%s", r2.ExitCode, r2.Stdout, r2.Stderr)}
+				second := filepath.Join(ctx.WorkDir, "snap2.json")
+				again := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--dir", src, "--out", second), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+				againJSON, err := os.ReadFile(second)
+				if again.ExitCode != 0 || err != nil || !bytes.Equal(againJSON, rawSnap) || string(again.Stdout) != wantRoot+"\n" {
+					return CustomRunResult{Message: "identical tree produced different manifest or root"}
 				}
-				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, r2.PeakRSSBytes)}
+				r2 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "verify", "--dir", src, "--snap", snapPath), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+				if r2.ExitCode != 0 || !sameSnapshotJSON(r2.Stdout, map[string]any{"ok": true, "expected_root": wantRoot, "actual_root": wantRoot, "mismatches": []any{}}) {
+					return CustomRunResult{Message: "invalid snapshot verification report"}
+				}
+				return CustomRunResult{Passed: true, Duration: r1.Duration + again.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, maxU64(again.PeakRSSBytes, r2.PeakRSSBytes))}
 			},
 		},
 		{
@@ -75,8 +85,23 @@ func buildCases42FsSnap() []TestCase {
 				_ = os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("same"), 0o644)
 				_ = os.WriteFile(filepath.Join(dir, "mod.txt"), []byte("before"), 0o644)
 				_ = os.WriteFile(filepath.Join(dir, "del.txt"), []byte("gone"), 0o644)
-				_ = os.WriteFile(filepath.Join(dir, "oldname.bin"), []byte("unique_payload_for_rename"), 0o644)
-
+				for _, sub := range []string{"src", "dst"} {
+					if err := os.Mkdir(filepath.Join(dir, sub), 0755); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+					if err := os.WriteFile(filepath.Join(dir, sub, "anchor"), []byte(sub), 0644); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+				}
+				for _, nm := range []string{"y.bin", "z.bin"} {
+					if err := os.WriteFile(filepath.Join(dir, "src", nm), []byte("same-content"), 0644); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+				}
+				oldRoot, err := fixtureTreeRoot(dir)
+				if err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
 				s1 := filepath.Join(ctx.WorkDir, "s1.json")
 				s2 := filepath.Join(ctx.WorkDir, "s2.json")
 				r1 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--dir", dir, "--out", s1), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
@@ -86,7 +111,21 @@ func buildCases42FsSnap() []TestCase {
 
 				_ = os.WriteFile(filepath.Join(dir, "mod.txt"), []byte("after"), 0o644)
 				_ = os.Remove(filepath.Join(dir, "del.txt"))
-				_ = os.Rename(filepath.Join(dir, "oldname.bin"), filepath.Join(dir, "newname.bin"))
+				// File identities cannot decide how to pair identical contents. Pair by
+				// lexical path as required, not the order of the physical renames.
+				if err := os.Rename(filepath.Join(dir, "src", "z.bin"), filepath.Join(dir, "dst", "a.bin")); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				if err := os.Rename(filepath.Join(dir, "src", "y.bin"), filepath.Join(dir, "dst", "b.bin")); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				modeChanged := []any{}
+				if runtime.GOOS != "windows" {
+					if err := os.Chmod(filepath.Join(dir, "keep.txt"), 0755); err != nil {
+						return CustomRunResult{Message: err.Error()}
+					}
+					modeChanged = append(modeChanged, "keep.txt")
+				}
 				_ = os.WriteFile(filepath.Join(dir, "added.txt"), []byte("new"), 0o644)
 
 				r2 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--dir", dir, "--out", s2), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
@@ -98,13 +137,14 @@ func buildCases42FsSnap() []TestCase {
 				if rd.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("diff failed: code=%d err=%s", rd.ExitCode, rd.Stderr)}
 				}
-				var dm map[string]any
-				if err := json.Unmarshal(rd.Stdout, &dm); err != nil {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("diff bad json: %v", err)}
+				newRoot, err := fixtureTreeRoot(dir)
+				if err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
-				rawOut := string(rd.Stdout)
-				if !strings.Contains(rawOut, `"added.txt"`) || !strings.Contains(rawOut, `"del.txt"`) || !strings.Contains(rawOut, `"mod.txt"`) || !strings.Contains(rawOut, `"oldname.bin"`) || !strings.Contains(rawOut, `"newname.bin"`) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("diff missing expected entries: %s", rawOut)}
+				digest := fmt.Sprintf("%x", sha256.Sum256([]byte("same-content")))
+				ren := []any{map[string]any{"from": "src/y.bin", "to": "dst/a.bin", "sha256": digest}, map[string]any{"from": "src/z.bin", "to": "dst/b.bin", "sha256": digest}}
+				if !sameSnapshotJSON(rd.Stdout, map[string]any{"old_root": oldRoot, "new_root": newRoot, "added": []any{"added.txt"}, "deleted": []any{"del.txt"}, "modified": []any{"mod.txt"}, "mode_changed": modeChanged, "renamed": ren}) {
+					return CustomRunResult{Message: "incorrect diff classifications or duplicate-content pairing"}
 				}
 				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration + rd.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, rd.PeakRSSBytes)}
 			},
@@ -119,6 +159,10 @@ func buildCases42FsSnap() []TestCase {
 				_ = os.MkdirAll(dir, 0o755)
 				_ = os.WriteFile(filepath.Join(dir, "f1.bin"), []byte("123456"), 0o644)
 				_ = os.WriteFile(filepath.Join(dir, "f2.bin"), []byte("abcdef"), 0o644)
+				oldRoot, err := fixtureTreeRoot(dir)
+				if err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
 				man := filepath.Join(ctx.WorkDir, "tamp.json")
 				r1 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--dir", dir, "--out", man), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 				if r1.ExitCode != 0 {
@@ -133,9 +177,13 @@ func buildCases42FsSnap() []TestCase {
 				if rv.ExitCode != 1 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected verify exit 1, got %d out=%s", rv.ExitCode, rv.Stdout)}
 				}
-				outS := string(rv.Stdout)
-				if !strings.Contains(outS, `"ok":false`) || !strings.Contains(outS, `"corrupted"`) || !strings.Contains(outS, `"missing"`) || !strings.Contains(outS, `"unexpected"`) {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("verify mismatch reasons incomplete: %s", outS)}
+				now, err := fixtureTreeRoot(dir)
+				if err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				mismatches := []any{map[string]any{"path": "extra.bin", "reason": "unexpected"}, map[string]any{"path": "f1.bin", "reason": "corrupted"}, map[string]any{"path": "f2.bin", "reason": "missing"}}
+				if len(bytes.TrimSpace(rv.Stderr)) == 0 || !sameSnapshotJSON(rv.Stdout, map[string]any{"ok": false, "expected_root": oldRoot, "actual_root": now, "mismatches": mismatches}) {
+					return CustomRunResult{Message: "incorrect mismatch roots, reasons, ordering or diagnostics"}
 				}
 				return CustomRunResult{Passed: true, Duration: rv.Duration, PeakRSSBytes: rv.PeakRSSBytes}
 			},
@@ -158,7 +206,10 @@ func buildCases42FsSnap() []TestCase {
 				if r1.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("base create failed: %s", r1.Stderr)}
 				}
-				baseRoot := strings.TrimSpace(string(r1.Stdout))
+				baseRoot, err := fixtureTreeRoot(dir)
+				if err != nil || string(r1.Stdout) != baseRoot+"\n" {
+					return CustomRunResult{Message: "base root mismatch"}
+				}
 
 				// Tamper file content with identical byte length & restore identical mtime
 				_ = os.WriteFile(fpath, []byte("BBBBBB"), 0o644)
@@ -178,7 +229,8 @@ func buildCases42FsSnap() []TestCase {
 				if r3.ExitCode != 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("verify-hashes create failed: %s", r3.Stderr)}
 				}
-				if strings.TrimSpace(string(r3.Stdout)) == baseRoot {
+				changedRoot, err := fixtureTreeRoot(dir)
+				if err != nil || changedRoot == baseRoot || string(r3.Stdout) != changedRoot+"\n" {
 					return CustomRunResult{Passed: false, Message: "--verify-hashes failed to detect same-size same-mtime tamper"}
 				}
 				return CustomRunResult{Passed: true, Duration: r1.Duration + r2.Duration + r3.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, r3.PeakRSSBytes)}
@@ -200,56 +252,153 @@ func buildCases42FsSnap() []TestCase {
 				if rCor.ExitCode != 1 || len(bytes.TrimSpace(rCor.Stderr)) == 0 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1 on corrupt manifest, got %d", rCor.ExitCode)}
 				}
+				for _, v := range []struct {
+					code int
+					args []string
+				}{{2, []string{"diff", "--old", badMan}}, {2, []string{"create", "--out", filepath.Join(ctx.WorkDir, "s.json")}}, {1, []string{"create", "--dir", filepath.Join(ctx.WorkDir, "missing-dir"), "--out", filepath.Join(ctx.WorkDir, "s.json")}}} {
+					r := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), v.args...), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+					if r.ExitCode != v.code || len(bytes.TrimSpace(r.Stderr)) == 0 {
+						return CustomRunResult{Message: "incorrect missing-flag or missing-directory exit"}
+					}
+				}
 				return CustomRunResult{Passed: true, Duration: rBad.Duration + rCor.Duration}
 			},
 		},
 		{
-			Name:     "stress_100mb_streaming_hash",
-			Category: CategoryStress,
-			Sandbox:  true,
-			Timeout:  45 * time.Second,
-			Stress: &StressSpec{
-				MaxWorkingRSSBytes: 32 << 20,
-				Scaling: &ScalingSpec{
-					MaxRatio:       25.0,
-					SmallCustomRun: makeSnapStreamingRun(5 << 20),
-				},
-			},
-			CustomRun: makeSnapStreamingRun(50 << 20),
+			Name: "stress_streaming_32mb_tree", Category: CategoryStress, Sandbox: true, Timeout: 25 * time.Second,
+			Stress: &StressSpec{MaxWorkingRSSBytes: 24 << 20}, CustomRun: makeSnapshotFixtureRun(200, true),
+		}, {
+			Name: "stress_scaling_5k_files", Category: CategoryStress, Sandbox: true, Timeout: 30 * time.Second,
+			Stress:    &StressSpec{MaxWorkingRSSBytes: 40 << 20, Scaling: &ScalingSpec{MaxRatio: 25, SmallCustomRun: makeSnapshotFixtureRun(500, false)}},
+			CustomRun: makeSnapshotFixtureRun(5000, false),
 		},
 	}
 }
 
-func makeSnapStreamingRun(totalBytes int) func(CustomRunContext) CustomRunResult {
+func makeSnapshotFixtureRun(n int, streaming bool) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		dir := filepath.Join(ctx.WorkDir, fmt.Sprintf("snap_stream_%d", totalBytes))
-		_ = os.RemoveAll(dir)
-		_ = os.MkdirAll(dir, 0o755)
-		bigPath := filepath.Join(dir, "blob.bin")
-		f, err := os.Create(bigPath)
+		dir, err := os.MkdirTemp(ctx.WorkDir, "snap-")
 		if err != nil {
-			return CustomRunResult{Passed: false, Message: err.Error()}
+			return CustomRunResult{Message: err.Error()}
 		}
-		chunk := bytes.Repeat([]byte{0x5A, 0xA5, 0x3C, 0xC3}, 16384)
-		rem := totalBytes
-		for rem > 0 {
-			w := len(chunk)
-			if rem < w {
-				w = rem
+		write := func(rel string, b []byte) error {
+			path := filepath.Join(dir, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+				return err
 			}
-			_, _ = f.Write(chunk[:w])
-			rem -= w
+			return os.WriteFile(path, b, 0644)
 		}
-		_ = f.Close()
-
-		outMan := filepath.Join(ctx.WorkDir, fmt.Sprintf("man_%d.json", totalBytes))
-		r1 := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "create", "--dir", dir, "--out", outMan), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
-		if r1.ExitCode != 0 {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("create %d exit=%d stderr=%s", totalBytes, r1.ExitCode, r1.Stderr), ExitCode: r1.ExitCode, Duration: r1.Duration, PeakRSSBytes: r1.PeakRSSBytes}
+		name := func(i int) string { return fmt.Sprintf("nested/d%02d/f%05d.bin", i%20, i) }
+		for i := 0; i < n; i++ {
+			if err := write(name(i), []byte(fmt.Sprintf("file %d\n", i))); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
 		}
-		if len(strings.TrimSpace(string(r1.Stdout))) != 64 {
-			return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected 64-hex merkle root on stdout, got %q", r1.Stdout)}
+		if streaming {
+			f, err := os.Create(filepath.Join(dir, "big"))
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			block := deterministicBenchBytes(64 << 10)
+			for i := 0; i < 512; i++ {
+				if _, err = f.Write(block); err != nil {
+					f.Close()
+					return CustomRunResult{Message: err.Error()}
+				}
+			}
+			if err = f.Close(); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: r1.Duration, PeakRSSBytes: r1.PeakRSSBytes}
+		var metrics CustomRunResult
+		run := func(args ...string) ([]byte, error) {
+			r := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), args...), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+			metrics.Duration += r.Duration
+			metrics.PeakRSSBytes = maxU64(metrics.PeakRSSBytes, r.PeakRSSBytes)
+			if r.ExitCode != 0 {
+				return nil, fmt.Errorf("%s exited %d: %s", args[0], r.ExitCode, r.Stderr)
+			}
+			return r.Stdout, nil
+		}
+		create := func(man string) (string, error) {
+			want, err := fixtureTreeRoot(dir)
+			if err != nil {
+				return "", err
+			}
+			out, err := run("create", "--dir", dir, "--out", man)
+			if err != nil {
+				return "", err
+			}
+			if string(out) != want+"\n" {
+				return "", fmt.Errorf("create root %q, want %s", out, want)
+			}
+			expectedEntries := n
+			if streaming {
+				expectedEntries++
+			}
+			b, err := os.ReadFile(man)
+			if err != nil {
+				return "", err
+			}
+			var snap struct {
+				Root    string `json:"merkle_root"`
+				Version int
+				Entries []struct{ Path string }
+			}
+			if json.Unmarshal(b, &snap) != nil || snap.Version != 1 || snap.Root != want || len(snap.Entries) != expectedEntries {
+				return "", fmt.Errorf("wrong manifest version, entries or root")
+			}
+			return want, nil
+		}
+		old := filepath.Join(ctx.WorkDir, fmt.Sprintf("old-%d.json", n))
+		oldRoot, err := create(old)
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		if streaming {
+			out, err := run("verify", "--dir", dir, "--snap", old)
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			var v struct {
+				Ok         bool
+				Expected   string `json:"expected_root"`
+				Actual     string `json:"actual_root"`
+				Mismatches []json.RawMessage
+			}
+			if json.Unmarshal(out, &v) != nil || !v.Ok || v.Expected != oldRoot || v.Actual != oldRoot || v.Mismatches == nil || len(v.Mismatches) != 0 {
+				return CustomRunResult{Message: "incorrect snapshot verify report"}
+			}
+		} else {
+			if err := os.Remove(filepath.Join(dir, filepath.FromSlash(name(0)))); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			if err := write(name(1), []byte("different")); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			if err := write("added.bin", []byte("new addition")); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			next := filepath.Join(ctx.WorkDir, fmt.Sprintf("new-%d.json", n))
+			nextRoot, err := create(next)
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			out, err := run("diff", "--old", old, "--new", next)
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			var actual map[string]any
+			want := map[string]any{"old_root": oldRoot, "new_root": nextRoot, "added": []any{"added.bin"}, "deleted": []any{name(0)}, "modified": []any{name(1)}, "mode_changed": []any{}, "renamed": []any{}}
+			if json.Unmarshal(out, &actual) != nil || !reflect.DeepEqual(actual, want) {
+				return CustomRunResult{Message: "incorrect snapshot diff classes, paths or roots"}
+			}
+		}
+		metrics.Passed = true
+		return metrics
 	}
+}
+func sameSnapshotJSON(data []byte, want map[string]any) bool {
+	var m map[string]any
+	return json.Unmarshal(data, &m) == nil && reflect.DeepEqual(m, want)
 }

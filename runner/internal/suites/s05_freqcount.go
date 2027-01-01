@@ -45,7 +45,7 @@ func buildCases05FreqCount() []TestCase {
 		fmt.Fprintf(&tieOut, "2\t%s\n", k)
 	}
 
-	// Stress: 100k unique keys (50k regular + 50k prefix-similar "user_000001"..) across ~400k lines,
+	// Stress: 100k unique keys (50k regular + 50k prefix-similar "user_000001"..) across 400k lines,
 	// with 50 hot keys having distinct counts 150..101 so Top-50 is 100% deterministic.
 	genHighCard := func(uniqueTotal int) func(w io.Writer) error {
 		return func(w io.Writer) error {
@@ -60,21 +60,22 @@ func buildCases05FreqCount() []TestCase {
 					}
 				}
 			}
-			half := (uniqueTotal - 50) / 2
-			// Half prefix-similar adversarial keys, 4 occurrences each.
-			for i := 0; i < half; i++ {
-				line := fmt.Sprintf("user_%06d\n", i)
-				for c := 0; c < 4; c++ {
-					if _, err := bw.WriteString(line); err != nil {
-						return err
-					}
+			// The first 50 counts sum to 6,275. Distribute all other rows
+			// evenly, preserving 50,000 common-prefix keys at the 100k size.
+			cold := uniqueTotal - 50
+			remaining := 4*uniqueTotal - 6275
+			for i := 0; i < cold; i++ {
+				var line string
+				if i < uniqueTotal/2 {
+					line = fmt.Sprintf("user_%06d\n", i+1)
+				} else {
+					line = fmt.Sprintf("k%d_tail_%06d\n", i%97, i)
 				}
-			}
-			// Remaining keys, 3 occurrences each.
-			rem := uniqueTotal - 50 - half
-			for i := 0; i < rem; i++ {
-				line := fmt.Sprintf("k%d_tail_%06d\n", i%97, i)
-				for c := 0; c < 3; c++ {
+				count := remaining / cold
+				if i < remaining%cold {
+					count++
+				}
+				for j := 0; j < count; j++ {
 					if _, err := bw.WriteString(line); err != nil {
 						return err
 					}
@@ -185,7 +186,7 @@ func buildCases05FreqCount() []TestCase {
 		{
 			Name:        "stress_100k_keys",
 			Category:    CategoryStress,
-			Description: "100,000 unique keys (incl. 50k prefix-similar) across ~355k lines, --top 50",
+			Description: "100,000 unique keys (incl. 50k prefix-similar) across exactly 400,000 lines, --top 50",
 			Argv:        []string{"--top", "50"},
 			StdinGen:    genHighCard(100_000),
 			Oracle:      oracle.ExactBytes{Expected: wantTop(50), WantExit: 0},

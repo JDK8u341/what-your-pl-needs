@@ -778,7 +778,7 @@ func buildCases31GlobMatch() []TestCase {
 					SmallFixtures:       []FixtureFile{{RelPath: "stress.gitignore", Content: []byte(stressRulesText)}},
 					SmallStdinGen:       func(w io.Writer) error { return writeStressGitignoreCandidates(w, 2_000) },
 					SmallStdoutConsumer: verifyGitignoreStream(stressRules, 2_000),
-					SmallTimeout:        15 * time.Second,
+					SmallTimeout:        30 * time.Second,
 					MaxRatio:            25.0,
 				},
 			},

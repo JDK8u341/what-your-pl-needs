@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -202,6 +203,8 @@ func buildCases25TarArch() []TestCase {
 				defer f.Close()
 				tr := tar.NewReader(f)
 				count := 0
+				var wantList []map[string]any
+				var totalBytes int
 				for {
 					hdr, err := tr.Next()
 					if err == io.EOF {
@@ -214,10 +217,38 @@ func buildCases25TarArch() []TestCase {
 					if hdr.Name != wantName {
 						return oracle.Result{Passed: false, Message: fmt.Sprintf("entry %d name = %q, want %q", count, hdr.Name, wantName)}
 					}
+					body, err := io.ReadAll(io.LimitReader(tr, 100))
+					expected := fmt.Sprintf("payload-%04d\n", count)
+					if err != nil || string(body) != expected {
+						return oracle.Result{Message: fmt.Sprintf("entry %s body mismatch", hdr.Name)}
+					}
+					totalBytes += len(expected)
+					wantList = append(wantList, map[string]any{"path": wantName, "type": "file", "mode": "0644", "mtime": 0, "size": len(expected)})
 					count++
 				}
 				if count != n {
 					return oracle.Result{Passed: false, Message: fmt.Sprintf("entry count = %d, want %d", count, n)}
+				}
+				if act.Invoke == nil {
+					return oracle.Result{Message: "missing list/verify callback"}
+				}
+				list, err := act.Invoke([]string{"list", "out.tar"}, nil)
+				if err != nil {
+					return oracle.Result{Message: err.Error()}
+				}
+				wantJSON, err := json.Marshal(wantList)
+				if err != nil {
+					return oracle.Result{Message: err.Error()}
+				}
+				if m := (oracle.CanonicalJSON{ExpectedJSON: string(wantJSON), WantExit: 0}).Verify(list); !m.Passed {
+					return m
+				}
+				ver, err := act.Invoke([]string{"verify", "out.tar"}, nil)
+				if err != nil {
+					return oracle.Result{Message: err.Error()}
+				}
+				if m := (oracle.ExactBytes{Expected: []byte(fmt.Sprintf("OK entries=%d bytes=%d\n", n, totalBytes)), WantExit: 0}).Verify(ver); !m.Passed {
+					return m
 				}
 				return oracle.Result{Passed: true, Message: "ok"}
 			},
@@ -563,6 +594,47 @@ func buildCases25TarArch() []TestCase {
 					},
 				},
 			},
+		},
+		TestCase{
+			Name: "stress_stream_16mb_create", Category: CategoryStress, Description: "Create a 16 MiB USTAR archive and independently check the file payload",
+			Argv: []string{"create", "--output", "big.tar", "--mtime", "0", "big.bin"}, Timeout: 30 * time.Second, Stress: &StressSpec{MaxWorkingRSSBytes: 24 << 20},
+			SetupFS: func(dir string) error {
+				f, err := os.Create(filepath.Join(dir, "big.bin"))
+				if err != nil {
+					return err
+				}
+				for i := 0; i < stream16Size/len(chunk32k); i++ {
+					if _, err = f.Write(chunk32k); err != nil {
+						f.Close()
+						return err
+					}
+				}
+				return f.Close()
+			},
+			Oracle: oracle.CustomFunc{Label: "IndependentUSTAR16", Fn: func(a oracle.Actual) oracle.Result {
+				if a.ExitCode != 0 {
+					return oracle.Result{Message: "create failed"}
+				}
+				f, err := os.Open(filepath.Join(a.WorkDir, "big.tar"))
+				if err != nil {
+					return oracle.Result{Message: err.Error()}
+				}
+				defer f.Close()
+				tr := tar.NewReader(f)
+				h, err := tr.Next()
+				if err != nil || h.Name != "big.bin" || h.Size != stream16Size || h.ModTime.Unix() != 0 {
+					return oracle.Result{Message: "incorrect large USTAR header"}
+				}
+				digest := sha256.New()
+				n, err := io.Copy(digest, tr)
+				if err != nil || n != stream16Size || hex.EncodeToString(digest.Sum(nil)) != stream16SHA {
+					return oracle.Result{Message: "incorrect large USTAR payload"}
+				}
+				if _, err = tr.Next(); err != io.EOF {
+					return oracle.Result{Message: "unexpected extra archive entry"}
+				}
+				return oracle.Result{Passed: true}
+			}},
 		},
 		// Gate 2 Stress 1a: 16 MiB streaming verify in O(1) RAM.
 		TestCase{

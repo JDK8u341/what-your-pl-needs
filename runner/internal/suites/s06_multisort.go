@@ -293,6 +293,7 @@ func buildCases06MultiSort() []TestCase {
 			Argv:        []string{"-n", "-g"},
 			Oracle:      oracle.ExitAndNonEmptyStderr{WantExit: 2},
 		},
+		{Name: "invalid_sep_empty", Category: CategoryAdversarial, Description: "Empty -t separator exits 2", Argv: []string{"-t", ""}, Oracle: oracle.ExitAndNonEmptyStderr{WantExit: 2}},
 		{
 			Name:        "invalid_sep_empty_and_multi",
 			Category:    CategoryAdversarial,
