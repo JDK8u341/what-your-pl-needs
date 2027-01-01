@@ -70,11 +70,14 @@ Missing `-- <CMD>`, negative `--timeout-ms`/`--grace-ms`/`--retries`/`--backoff-
 ```
 - `reason`: `"exited"` (normal exit), `"timeout_term"` (exited during graceful phase), `"timeout_kill"` (required hard kill after `--grace-ms`), or `"spawn_error"`.
 - `stdout_sha256` / `stderr_sha256`: `#23` SHA-256 hex digest of full captured bytes (computed streaming or over captured buffer so even multi-MB streams are verified bit-for-bit!).
-- Include `"stdout_preview"` / `"stderr_preview"` (first 256 UTF-8-safe bytes or base64? Keep exact fields above; optional `"stdout_head"` if needed, never altering core keys).
+- Additional preview fields are optional; they do not replace the byte counts or SHA-256 digests.
 
 ### Exit Codes
 - `0`: Final attempt exited with status `0` (`reason == "exited"`).
-- `1`: Final attempt failed (`exit_code != 0`), timed out (`timeout_term` / `timeout_kill`), or failed to spawn. (Wait: in non-`--json` mode, exit `1` on timeout/spawn error or propagate child exit code; in `--json` mode, exit `0` if `ok == true` else `1` or child non-zero? Let's make it crisp: exit `0` iff final attempt exited `0`, else exit `1` on timeout/spawn error or child non-zero exit code—actually exiting `child.exit_code` when `exited` and `124` on timeout, or always `1`? Standard: `0` if final attempt exited `0`; `124` on timeout; `child.exit_code` (clamped non-zero) on child failure; `2` on CLI usage error! Wait—if `--json` is passed and `ok == false`, returning non-zero (`124` for timeout, `child.exit_code` for failure) is both standard `timeout(1)` convention and clean.)
+- A non-zero normal exit from the child: propagate the child's exit code.
+- `124`: Timeout, whether termination was graceful or forced.
+- `1`: Spawn failure or a child killed by a signal without an exit code.
+- `2`: Invalid CLI usage. `--json` changes the output, not these exit codes.
 
 ---
 

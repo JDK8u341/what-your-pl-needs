@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,6 +26,8 @@ func TestMain(m *testing.M) {
 			_, _ = os.Stdout.WriteString("graceful_bye\n")
 			os.Exit(0)
 		case "ignore_grace":
+			// Sleeping ignores stdin EOF, but not the POSIX graceful signal.
+			signal.Ignore(syscall.SIGTERM)
 			time.Sleep(5 * time.Second)
 			os.Exit(0)
 		}
