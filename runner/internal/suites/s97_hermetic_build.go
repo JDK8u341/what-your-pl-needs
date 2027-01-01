@@ -2,6 +2,7 @@ package suites
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -134,7 +135,57 @@ func s97MakeStress(n int) func(CustomRunContext) CustomRunResult {
 		tracePath := filepath.Join(dir, "trace.json")
 		_ = s8WriteFile(mPath, []byte(s97MakeFanoutManifest(tool, n)))
 
-		out := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "build", "--manifest", mPath, "--jobs", "4", "--trace", tracePath, "--json", "all")
+		tmp := filepath.Join(dir, "build-temp")
+		if e := os.Mkdir(tmp, 0o755); e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		run := func() SubprocessOutcome {
+			args := append(append([]string{}, ctx.BaseCmd...), "build", "--manifest", mPath, "--jobs", "4", "--trace", tracePath, "--json", "all")
+			return ctx.RunProcess(args, dir, map[string]string{"TMPDIR": tmp, "TMP": tmp, "TEMP": tmp}, nil, s7CtxRemaining(ctx, 60*time.Second))
+		}
+		// The fixture's tool prefixes each input with its target's literal name.
+		// Compute digests from the manifest, never from the candidate's old output.
+		checkTree := func(changed bool) error {
+			cols := n / 4
+			want := map[string]string{"done.txt": "clean\n"}
+			for idx := 0; idx < n; idx++ {
+				base := idx % cols
+				v := fmt.Sprintf("payload-%d", base)
+				if changed && base == 0 {
+					v = "updated-source-0"
+				}
+				for at := base; at <= idx; at += cols {
+					v = fmt.Sprintf("[t%d]%s", at, v)
+				}
+				want[fmt.Sprintf("t%d.out", idx)] = v
+			}
+			ds, e := os.ReadDir(filepath.Join(dir, "out"))
+			if e != nil {
+				return e
+			}
+			if len(ds) != len(want) {
+				return fmt.Errorf("output tree has %d entries, want %d", len(ds), len(want))
+			}
+			for _, d := range ds {
+				v, ok := want[d.Name()]
+				if !ok || d.IsDir() {
+					return fmt.Errorf("unexpected output %s", d.Name())
+				}
+				b, e := os.ReadFile(filepath.Join(dir, "out", d.Name()))
+				if e != nil || sha256.Sum256(b) != sha256.Sum256([]byte(v)) {
+					return fmt.Errorf("wrong output SHA-256 for %s", d.Name())
+				}
+			}
+			entries, e := os.ReadDir(tmp)
+			if e != nil {
+				return e
+			}
+			if len(entries) > 0 {
+				return fmt.Errorf("temporary sandbox left behind in build TMPDIR: %s", entries[0].Name())
+			}
+			return nil
+		}
+		out := run()
 		if out.ExitCode != 0 {
 			return s8Fail(fmt.Sprintf("hermetic build exit=%d", out.ExitCode), 1, out.PeakRSSBytes, out.Duration, out)
 		}
@@ -187,7 +238,24 @@ func s97MakeStress(n int) func(CustomRunContext) CustomRunResult {
 		if !hasOverlap {
 			return s8Fail("expected Chrome Trace events from --jobs 4 to show parallel interval overlap", 1, out.PeakRSSBytes, out.Duration, out)
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
+		if e := checkTree(false); e != nil {
+			return s8Fail("cold build: "+e.Error(), 1, out.PeakRSSBytes, out.Duration, out)
+		}
+		if e := s8WriteFile(filepath.Join(dir, "src", "t0.txt"), []byte("updated-source-0")); e != nil {
+			return CustomRunResult{Message: e.Error()}
+		}
+		inc := run()
+		peak := s7MaxU64(out.PeakRSSBytes, inc.PeakRSSBytes)
+		dur := out.Duration + inc.Duration
+		z, e := s8ParseJSONObject(inc.Stdout)
+		execs, _ := s7ToInt64(z["executed_actions"])
+		if inc.ExitCode != 0 || e != nil || z["ok"] != true || execs != 5 {
+			return s8Fail(fmt.Sprintf("incremental build: exit=%d executed=%d (want 4 column targets + aggregate)", inc.ExitCode, execs), 2, peak, dur, inc)
+		}
+		if e := checkTree(true); e != nil {
+			return s8Fail("incremental build: "+e.Error(), 2, peak, dur, inc)
+		}
+		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 	}
 }
 

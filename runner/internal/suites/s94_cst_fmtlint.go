@@ -1,53 +1,69 @@
 package suites
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
 
+// 500 physical lines per function. Splitting the first line into several
+// expressions preserves actual nesting >=500 even for the 500-line fixture.
 func s94BigProgram(lines int) string {
-	var sb strings.Builder
-	// Deeply nested let/if blocks + comments matching SPEC.md stress_deep_nested_cst_formatting
-	n := lines / 5
-	if n < 10 {
-		n = 10
-	}
-	blocks := n / 20
-	if blocks < 1 {
-		blocks = 1
-	}
-	for b := 0; b < blocks; b++ {
-		sb.WriteString(fmt.Sprintf("(* block %d (* nested *) *)\nlet block_%d x =\n", b, b))
-		for i := 0; i < 20; i++ {
-			sb.WriteString(fmt.Sprintf("  let v%d = if x > %d then x + %d else x - 1 in\n", i, i, i))
+	var b strings.Builder
+	for block := 0; block < lines/500; block++ {
+		fmt.Fprintf(&b, "let   block_%d x = (* block%d *) let a = x in let b = a in let c = b in\n", block, block)
+		prev := "c"
+		for i := 0; i < 498; i++ {
+			fmt.Fprintf(&b, "let v%d = %s in\n", i, prev)
+			prev = fmt.Sprintf("v%d", i)
 		}
-		sb.WriteString("  v19\n")
+		fmt.Fprintf(&b, "if true then %s else x\n", prev)
 	}
-	return sb.String()
+	return b.String()
 }
+
+// These generated programs have only identifiers, numbers, single-line
+// nonnested comments, and punctuation. Preserve each token including the
+// comment text and its position without imposing an unspecified whitespace layout.
+var s94FixtureLexer = regexp.MustCompile(`\(\*[^*]*\*\)|[a-zA-Z_0-9]+|[^[:space:]]`)
 
 func s94MakeStress(lines int) func(CustomRunContext) CustomRunResult {
 	return func(ctx CustomRunContext) CustomRunResult {
-		dir, clean, err := s8MakeDir(ctx, "s94-stress")
-		if err != nil {
-			return CustomRunResult{Message: err.Error()}
+		dir, clean, e := s8MakeDir(ctx, "s94-stress")
+		if e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
 		defer clean()
 		p := filepath.Join(dir, "big.ml")
-		_ = s8WriteFile(p, []byte(s94BigProgram(lines)))
-
-		fOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "fmt", "--write", p)
-		if fOut.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("fmt --write exit=%d", fOut.ExitCode), 1, fOut.PeakRSSBytes, fOut.Duration, fOut)
+		src := s94BigProgram(lines)
+		if e = s8WriteFile(p, []byte(src)); e != nil {
+			return CustomRunResult{Message: e.Error()}
 		}
-		lOut := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 45*time.Second), "lint", "--json", p)
-		peak := s7MaxU64(fOut.PeakRSSBytes, lOut.PeakRSSBytes)
-		dur := fOut.Duration + lOut.Duration
-		if lOut.ExitCode != 0 {
-			return s8Fail(fmt.Sprintf("lint exit=%d", lOut.ExitCode), 2, peak, dur, lOut)
+		var peak uint64
+		var dur time.Duration
+		var first []byte
+		for pass := 1; pass <= 2; pass++ {
+			o := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 30*time.Second), "fmt", "--print-width", "80", "--write", p)
+			dur += o.Duration
+			peak = s7MaxU64(peak, o.PeakRSSBytes)
+			out, e := os.ReadFile(p)
+			if e != nil || o.ExitCode != 0 || len(out) == 0 {
+				return s8Fail(fmt.Sprintf("format pass %d: exit %d, read %v", pass, o.ExitCode, e), pass, peak, dur, o)
+			}
+			if pass == 1 {
+				if !slices.Equal(s94FixtureLexer.FindAllString(src, -1), s94FixtureLexer.FindAllString(string(out), -1)) {
+					return s8Fail("formatted MiniML lost, changed or reordered fixture tokens/comments", pass, peak, dur, o)
+				}
+				first = out
+			} else if sha256.Sum256(first) != sha256.Sum256(out) || !bytes.Equal(first, out) {
+				return s8Fail("second width-80 formatting changed bytes", pass, peak, dur, o)
+			}
 		}
 		return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
 	}

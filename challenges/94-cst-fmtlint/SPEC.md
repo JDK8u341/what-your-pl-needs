@@ -113,7 +113,7 @@ FUNCTION apply_fixes_safely(src: Bytes, edits: Array<TextEdit>) -> Bytes:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_deep_nested_cst_formatting` | Format deeply nested `MiniML` source files of `N=500` vs `10N=5,000` lines (500+ nested `let`/`match`/`if` expressions + comments) at width `80` | Exact formatted SHA-256 + idempotence, `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-04`, `DP-13`, `DP-15` |
+| `stress_deep_nested_cst_formatting` | Format deeply nested `MiniML` source files of `N=500` vs `10N=5,000` lines (500+ nested `let`/`match`/`if` expressions + comments) at width `80` | Exact token/comment sequence vs. input; formatted SHA-256 and bytes identical across two width-80 passes (the CLI does not prescribe a unique whitespace layout), `PeakRSS <= M_base + 48 MiB`, `ScalingRatio <= 25.0`, timeout `30s` | `DP-04`, `DP-13`, `DP-15` |
 
 ---
 
