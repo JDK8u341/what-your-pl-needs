@@ -232,7 +232,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 
 1. **基线自动校准（Per-PL Calibration）**：
    - 运行前以零参数、空 `stdin`（`< /dev/null`）执行 3 次 `calibrate_cmd`（默认 `#01`）取中位数，测得语言固有内存基线 $M_{\text{base}}(\text{PL})$ 与冷启动开销 $T_{\text{boot}}(\text{PL})$。
-   - 跨平台峰值 RSS 采集：Windows 使用 Win32 Job Object（`QueryInformationJobObject` `PeakProcessMemoryUsed`，即使子进程退出仍精准捕获）；Linux/macOS 使用 `syscall.Rusage.Maxrss`。
+   - 跨平台峰值 RSS 采集：Windows 使用 Win32 Job Object（`QueryInformationJobObject` `PeakProcessMemoryUsed`，即使子进程退出仍精准捕获）；Linux/macOS 使用 `syscall.Rusage.Maxrss`。Linux 的结果可能包含 `exec` 前的内存高水位；[计量限制和独立复现](./LINUX_RSS.md)。
 2. **Gate 1 — 正确性门禁（必须全过）**：
    - 覆盖 `smoke`（基本主流程）、`conformance`（RFC/标准规范向量）、`adversarial`（恶意/边界输入）三类用例，100% 通过即过 Gate 1。若对抗用例在规格中声明了显式工作内存上限（如 `#24` 长度炸弹 `24 MiB`、`#27` 解压炸弹 `16 MiB`），Gate 1 同样强制执行 $M_{\text{RSS,peak}} \le M_{\text{base}} + M_{\text{working}}$ 检查。
 3. **Gate 2 — 设计压力门禁（必须全过，开发期可用 `--skip-stress` 临时跳过）**：

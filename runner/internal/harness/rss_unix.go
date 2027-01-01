@@ -16,7 +16,8 @@ import (
 )
 
 // RunProcess executes a child process on Unix (Linux/macOS) in its own process group so
-// timeouts terminate the entire descendant tree, and collects exact Peak RSS from rusage.Maxrss.
+// timeouts terminate the entire descendant tree, and collects kernel-reported Peak RSS from rusage.Maxrss. On Linux this may
+// include pre-exec memory; see docs/LINUX_RSS.md.
 func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	if len(spec.Argv) == 0 {
 		return ProcessResult{StartErr: fmt.Errorf("empty argv")}
