@@ -538,8 +538,25 @@ func s62RunStressScaled(totalReqs int) func(CustomRunContext) CustomRunResult {
 		var failHalf atomic.Bool
 		var halfProbeHits atomic.Int64
 		var gateMu sync.Mutex
-		var probeGate chan struct{}
+		var probeGate, blackholeGate chan struct{}
+		var blockedHits, limitedHits atomic.Int64
 		upAddr, stopUp, err := s61StartMockHTTP(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/blackhole/work" {
+				blockedHits.Add(1)
+				gateMu.Lock()
+				gate := blackholeGate
+				gateMu.Unlock()
+				if gate != nil {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return
+					}
+				}
+			}
+			if r.URL.Path == "/limited/work" {
+				limitedHits.Add(1)
+			}
 			if r.URL.Path == "/cb/probe" {
 				halfProbeHits.Add(1)
 				gateMu.Lock()
@@ -587,7 +604,27 @@ bulkhead_max = 64
 cb_failure_threshold = 3
 cb_open_timeout_ms = 1000
 max_retries = 0
-`, upAddr, upAddr))
+
+[[routes]]
+prefix = "/limited/"
+upstream = %q
+rate_capacity = 1
+rate_refill_per_sec = 1.0
+bulkhead_max = 8
+cb_failure_threshold = 10
+cb_open_timeout_ms = 1000
+max_retries = 0
+
+[[routes]]
+prefix = "/blackhole/"
+upstream = %q
+rate_capacity = 1000
+rate_refill_per_sec = 1000.0
+bulkhead_max = 1
+cb_failure_threshold = 100
+cb_open_timeout_ms = 1000
+max_retries = 0
+`, upAddr, upAddr, upAddr, upAddr))
 		defer rmCfg()
 
 		proc, err := ctx.StartManaged(ManagedProcSpec{
@@ -634,7 +671,35 @@ max_retries = 0
 			gate := make(chan struct{})
 			gateMu.Lock()
 			probeGate = gate
+			bhGate := make(chan struct{})
+			blackholeGate = bhGate
 			gateMu.Unlock()
+			blockedHits.Store(0)
+			limitedHits.Store(0)
+			bhResult := make(chan int, 1)
+			go func() {
+				r, e := cl.Get(base + "/blackhole/work")
+				if e != nil {
+					bhResult <- 0
+					return
+				}
+				r.Body.Close()
+				bhResult <- r.StatusCode
+			}()
+			until := time.Now().Add(500 * time.Millisecond)
+			for blockedHits.Load() != 1 && time.Now().Before(until) {
+				time.Sleep(time.Millisecond)
+			}
+			if blockedHits.Load() != 1 {
+				cycleErr = "blackhole upstream never received first request"
+			}
+			st1, _, e1 := s62HTTPDo("GET", base+"/limited/work", nil)
+			st2, _, e2 := s62HTTPDo("GET", base+"/limited/work", nil)
+			st3, _, e3 := s62HTTPDo("GET", base+"/blackhole/work", nil)
+			if e1 != nil || e2 != nil || e3 != nil || st1 != 200 || st2 != 429 || limitedHits.Load() != 1 || st3 != 503 || blockedHits.Load() != 1 {
+				cycleErr = fmt.Sprintf("rate/bulkhead mismatch: %d/%d/%d hits=%d/%d errors=%v/%v/%v", st1, st2, st3, limitedHits.Load(), blockedHits.Load(), e1, e2, e3)
+			}
+
 			var probes sync.WaitGroup
 			var okCnt, rejCnt atomic.Int64
 			for i := 0; i < 50; i++ {
@@ -673,6 +738,10 @@ max_retries = 0
 				}()
 			}
 			healthy.Wait()
+			close(bhGate)
+			if st := <-bhResult; st != 200 {
+				cycleErr = fmt.Sprintf("held blackhole request returned %d after release", st)
+			}
 			dl := time.Now().Add(2 * time.Second)
 			for (rejCnt.Load() < 49 || halfProbeHits.Load() < 1) && time.Now().Before(dl) {
 				time.Sleep(5 * time.Millisecond)
@@ -681,6 +750,7 @@ max_retries = 0
 			probes.Wait()
 			gateMu.Lock()
 			probeGate = nil
+			blackholeGate = nil
 			gateMu.Unlock()
 			if halfProbeHits.Load() != 1 || okCnt.Load() != 1 || rejCnt.Load() != 49 {
 				cycleErr = fmt.Sprintf("cycle %d: probe hits=%d ok=%d rejects=%d", cycle, halfProbeHits.Load(), okCnt.Load(), rejCnt.Load())
@@ -692,6 +762,6 @@ max_retries = 0
 		}
 		_ = json.Valid(nil)
 		_ = net.IPv4len
-		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d healthy requests concurrent with %d 50-way Half-Open storms; exactly one upstream probe each", totalReqs, cycles)}
+		return CustomRunResult{Passed: true, Duration: time.Since(start), PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: fmt.Sprintf("%d healthy requests concurrent with %d 50-way Half-Open storms and rate-limit/blocked bulkhead checks; exactly one upstream probe each", totalReqs, cycles)}
 	}
 }
