@@ -270,10 +270,10 @@ func buildCases46Tarbackup() []TestCase {
 				MaxWorkingRSSBytes: 32 << 20,
 				Scaling: &ScalingSpec{
 					MaxRatio:       25.0,
-					SmallCustomRun: makeBackupStreamingRun(3200*1024, testKey),
+					SmallCustomRun: makeBackupStreamingRun(3_200_000, testKey),
 				},
 			},
-			CustomRun: makeBackupStreamingRun(32000*1024, testKey),
+			CustomRun: makeBackupStreamingRun(32_000_000, testKey),
 		},
 	}
 }
@@ -341,7 +341,7 @@ func makeBackupStreamingRun(totalBytes int, keyHex string) func(CustomRunContext
 		if json.Unmarshal(r2.Stdout, &m2) != nil || m2["merkle_root"] != wantRoot || rootErr != nil || actualRoot != wantRoot {
 			return CustomRunResult{Passed: false, Message: "streaming restore merkle mismatch"}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: r1.Duration + rv.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, maxU64(rv.PeakRSSBytes, r2.PeakRSSBytes))}
+		return CustomRunResult{Passed: true, ExitCode: 0, InvocationCount: 3, Duration: r1.Duration + rv.Duration + r2.Duration, PeakRSSBytes: maxU64(r1.PeakRSSBytes, maxU64(rv.PeakRSSBytes, r2.PeakRSSBytes))}
 	}
 }
 

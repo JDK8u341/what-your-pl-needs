@@ -595,8 +595,8 @@ func buildCases27GzipDeflate() []TestCase {
 	}
 
 	// ---- Gate 2: Stress (4 MB streaming decompress RSS + 400KB vs 4MB scaling) ----
-	smallCorpus := buildDeflateStructuredCorpus(400 * 1024)
-	largeCorpus := buildDeflateStructuredCorpus(4 * 1024 * 1024)
+	smallCorpus := buildDeflateStructuredCorpus(400_000)
+	largeCorpus := buildDeflateStructuredCorpus(4_000_000)
 	smallCorpusSHA := sha256.Sum256(smallCorpus)
 	largeCorpusSHA := sha256.Sum256(largeCorpus)
 	smallGz := refGzipCompress(smallCorpus, gzip.DefaultCompression)

@@ -146,7 +146,7 @@ FUNCTION run_build(manifest_path, requested_targets, opts):
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
 | `stress_dag_100_targets_incremental` | `N=10` vs `10N=100` target layered DAG (`minibuild --dry-run --json` + 1-leaf invalidation) | Exact topological order & invalidated target set, `ScalingRatio <= 25.0`, `PeakRSS <= M_base + 32 MiB`, timeout `30s` | `DP-13`, `DP-15` |
-| `stress_200_sequential_spawns` | 100-target sequential build executing portable echo/touch helper commands + zero-exec incremental second pass | All 100 targets built once, 0 executed on pass 2, zero leaked handles/zombies, `PeakRSS <= M_base + 32 MiB`, timeout `45s` | `DP-07`, `DP-15` |
+| `stress_100_sequential_spawns` | 100-target sequential build executing portable echo/touch helper commands + zero-exec incremental second pass | All 100 targets built once, 0 executed on pass 2 (independent child log and real outputs; completion under the process budget is not an OS-wide handle/zombie count), `PeakRSS <= M_base + 32 MiB`, timeout `45s` | `DP-07`, `DP-15` |
 
 ---
 

@@ -306,8 +306,8 @@ func buildCases40AhoFuzzy() []TestCase {
 
 	// Gate 2 Stress A: 2,000 patterns streaming across 200 KB vs 2 MB
 	acPats, acPatsBytes := buildStressAC2kPatterns()
-	acSmallText := buildStressACCorpus(200 * 1024)
-	acLargeText := buildStressACCorpus(2 * 1024 * 1024)
+	acSmallText := buildStressACCorpus(200_000)
+	acLargeText := buildStressACCorpus(2_000_000)
 	smallM, smallU := refACCount(acPats, acSmallText)
 	largeM, largeU := refACCount(acPats, acLargeText)
 	wantACSmall := fmt.Sprintf("matches=%d unique_patterns=%d\n", smallM, smallU)

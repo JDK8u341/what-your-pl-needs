@@ -190,7 +190,7 @@ func buildCases45ProcSupervise() []TestCase {
 				}
 				oh := sha256.Sum256([]byte("hello-out"))
 				eh := sha256.Sum256([]byte("hello-err"))
-				if m["ok"] != true || m["reason"] != "exited" ||
+				if m["ok"] != true || m["reason"] != "exited" || m["stdout_len"] != float64(len("hello-out")) || m["stderr_len"] != float64(len("hello-err")) ||
 					m["stdout_sha256"] != hex.EncodeToString(oh[:]) ||
 					m["stderr_sha256"] != hex.EncodeToString(eh[:]) {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("report mismatch: %v", m)}
@@ -216,11 +216,11 @@ func buildCases45ProcSupervise() []TestCase {
 				}
 				var m map[string]any
 				_ = json.Unmarshal(res.Stdout, &m)
-				if m["ok"] != true || int(m["attempts"].(float64)) != 3 {
+				if m["ok"] != true || m["attempts"] != float64(3) {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected attempts=3, got %v", m)}
 				}
 				sched, _ := m["backoff_schedule_ms"].([]any)
-				if len(sched) != 2 || int(sched[0].(float64)) != 25 || int(sched[1].(float64)) != 50 {
+				if len(sched) != 2 || sched[0] != float64(25) || sched[1] != float64(50) {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected [25,50], got %v", sched)}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
@@ -271,7 +271,7 @@ func buildCases45ProcSupervise() []TestCase {
 				_ = json.Unmarshal(res.Stdout, &m)
 				wantE := sha256.Sum256(bytes.Repeat([]byte{'E'}, sz))
 				wantO := sha256.Sum256(bytes.Repeat([]byte{'O'}, sz))
-				if int(m["stdout_len"].(float64)) != sz || int(m["stderr_len"].(float64)) != sz ||
+				if m["stdout_len"] != float64(sz) || m["stderr_len"] != float64(sz) ||
 					m["stdout_sha256"] != hex.EncodeToString(wantO[:]) ||
 					m["stderr_sha256"] != hex.EncodeToString(wantE[:]) {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("1MB dual-pipe sha/len mismatch: %v", m)}
@@ -374,7 +374,7 @@ func makeDualPipeScalingRun(sz int) func(CustomRunContext) CustomRunResult {
 		_ = json.Unmarshal(res.Stdout, &m)
 		wantO := sha256.Sum256(bytes.Repeat([]byte{'O'}, sz))
 		wantE := sha256.Sum256(bytes.Repeat([]byte{'E'}, sz))
-		if int(m["stdout_len"].(float64)) != sz || int(m["stderr_len"].(float64)) != sz ||
+		if m["stdout_len"] != float64(sz) || m["stderr_len"] != float64(sz) ||
 			m["stdout_sha256"] != hex.EncodeToString(wantO[:]) ||
 			m["stderr_sha256"] != hex.EncodeToString(wantE[:]) {
 			return CustomRunResult{Passed: false, Message: "10MB interleaved sha mismatch", Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}

@@ -289,9 +289,24 @@ func makeWALStressRun(n int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("wal batch %d exit=%d stderr=%s", n, rb.ExitCode, rb.Stderr), ExitCode: rb.ExitCode, Duration: rb.Duration, PeakRSSBytes: rb.PeakRSSBytes}
 		}
 
+		before, err := walSegmentBytes(db)
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
 		rc := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "--dir", db, "--max-seg-bytes", "131072", "compact"), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
 		if rc.ExitCode != 0 {
 			return CustomRunResult{Passed: false, Message: fmt.Sprintf("wal compact %d failed: %s", n, rc.Stderr)}
+		}
+		after, err := walSegmentBytes(db)
+		if err != nil {
+			return CustomRunResult{Message: err.Error()}
+		}
+		var stats struct {
+			Before int64 `json:"before_bytes"`
+			After  int64 `json:"after_bytes"`
+		}
+		if json.Unmarshal(rc.Stdout, &stats) != nil || stats.Before != before || stats.After != after {
+			return CustomRunResult{Message: "reported compaction byte counts differ from on-disk WAL segments"}
 		}
 		if !validCompaction(rc.Stdout, distinct, 0.45) {
 			return CustomRunResult{Message: "incorrect live_keys or compaction shrinkage"}
@@ -313,7 +328,16 @@ func makeWALStressRun(n int) func(CustomRunContext) CustomRunResult {
 		if !bytes.Equal(rg.Stdout, wantReads.Bytes()) {
 			return CustomRunResult{Message: "reads after compaction returned incorrect values"}
 		}
-		return CustomRunResult{Passed: true, ExitCode: 0, Duration: rb.Duration + rc.Duration + rg.Duration, PeakRSSBytes: maxU64(rb.PeakRSSBytes, maxU64(rc.PeakRSSBytes, rg.PeakRSSBytes))}
+		scan := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), "--dir", db, "scan-prefix", "k"), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+		var full bytes.Buffer
+		for i := 0; i < distinct; i++ {
+			latest := n - 1 - (n-1-i)%distinct
+			fmt.Fprintf(&full, "k%05d\tv_%06d_payload_0123456789abcdef\n", i, latest)
+		}
+		if scan.ExitCode != 0 || !bytes.Equal(scan.Stdout, full.Bytes()) {
+			return CustomRunResult{Message: "full post-compact live state differs"}
+		}
+		return CustomRunResult{Passed: true, InvocationCount: 4, Duration: rb.Duration + rc.Duration + rg.Duration + scan.Duration, PeakRSSBytes: maxU64(maxU64(rb.PeakRSSBytes, rc.PeakRSSBytes), maxU64(rg.PeakRSSBytes, scan.PeakRSSBytes))}
 	}
 }
 
@@ -324,4 +348,20 @@ func validCompaction(data []byte, keys int, ratio float64) bool {
 		Live   int   `json:"live_keys"`
 	}
 	return json.Unmarshal(data, &report) == nil && report.Live == keys && report.Before > 0 && report.After > 0 && float64(report.After) <= float64(report.Before)*ratio
+}
+
+func walSegmentBytes(dir string) (int64, error) {
+	files, err := filepath.Glob(filepath.Join(dir, "*.wal"))
+	if err != nil {
+		return 0, err
+	}
+	var n int64
+	for _, p := range files {
+		st, err := os.Stat(p)
+		if err != nil {
+			return 0, err
+		}
+		n += st.Size()
+	}
+	return n, nil
 }

@@ -313,6 +313,7 @@ func makeSnapshotFixtureRun(n int, streaming bool) func(CustomRunContext) Custom
 		var metrics CustomRunResult
 		run := func(args ...string) ([]byte, error) {
 			r := ctx.RunProcess(append(append([]string(nil), ctx.BaseCmd...), args...), ctx.WorkDir, ctx.Env, nil, ctx.Timeout)
+			metrics.InvocationCount++
 			metrics.Duration += r.Duration
 			metrics.PeakRSSBytes = maxU64(metrics.PeakRSSBytes, r.PeakRSSBytes)
 			if r.ExitCode != 0 {

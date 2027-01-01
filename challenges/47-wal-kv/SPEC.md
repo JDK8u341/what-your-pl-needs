@@ -68,7 +68,7 @@ Missing `--dir` or unknown subcommand/flags → diagnostic to `stderr`, exit `2`
 5. `wal-kv --dir <D> batch`: reads commands line-by-line from `stdin` (`PUT <k> <v>`, `DEL <k>`, `GET <k>`, `SYNC`, `COMMIT`):
    - For each `PUT`/`DEL`, appends record; if `--sync-every <N>` (default `1`) or `SYNC` is given, `fsync`s and emits `ACK <seq>\n` (flushed!) to `stdout` so a test harness can `SIGKILL` mid-batch and verify every `ACK`ed write survived!
    - For `GET <k>`, emits `VAL <v>\n` or `NOT_FOUND\n` on `stdout` without failing the batch.
-6. `wal-kv --dir <D> compact`: merges all immutable/closed segments (and optionally rolls the active segment first so ALL dead overwrites & tombstones are reclaimed!), writes fresh compacted `.wal` + `.hint` files via temp-file + `fsync` + atomic `rename`, removes superseded `.wal`/`.hint` files, `fsync`s directory, and emits Canonical JSON `{"before_bytes":B1,"after_bytes":B2,"live_keys":K}\n`, exit `0`.
+6. `wal-kv --dir <D> compact`: merges all immutable/closed segments (and optionally rolls the active segment first so ALL dead overwrites & tombstones are reclaimed!), writes fresh compacted `.wal` + `.hint` files via temp-file + `fsync` + atomic `rename`, removes superseded `.wal`/`.hint` files, `fsync`s directory, and emits Canonical JSON `{"before_bytes":B1,"after_bytes":B2,"live_keys":K}\n` (byte counts are the total sizes of the `.wal` segments before and after compaction, excluding hint files), exit `0`.
 7. `wal-kv --dir <D> stats`: emits Canonical JSON `{"segments":S,"total_bytes":B,"live_keys":K}\n`, exit `0`.
 
 ### Exit Codes
@@ -150,7 +150,7 @@ FUNCTION open_bitcask(dir: String) -> DB:
 ### Gate 2 — Design Pressure
 | Case ID | Workload | Pass Threshold | Targeted Pressure |
 | :--- | :--- | :--- | :--- |
-| `stress_10k_writes_compact_and_reads` | `batch` `N=1,000` vs `10N=10,000` PUTs (with 70% overwrites), followed by `compact` and 1,000 `GET`s | Exact live KV SHA-256, `ScalingRatio <= 25.0`, `after_bytes <= 0.45 * before_bytes`, `PeakRSS <= M_base + 48 MiB`, timeout `45s` | `DP-07`, `DP-11`, `DP-12` |
+| `stress_10k_writes_compact_and_reads` | `batch` `N=1,000` vs `10N=10,000` PUTs (with 70% overwrites), followed by `compact`, 1,000 `GET`s and a sorted scan of all live keys | Exact live KV SHA-256, `ScalingRatio <= 25.0`, `after_bytes <= 0.45 * before_bytes`, `PeakRSS <= M_base + 48 MiB`, timeout `45s` | `DP-07`, `DP-11`, `DP-12` |
 
 ---
 

@@ -403,7 +403,7 @@ cmd = ["%s", "log_write", "%s", "c", "c.out", "no"]
 			CustomRun: makeBuildDryDAGRun(100),
 		},
 		{
-			Name:     "stress_200_sequential_spawns",
+			Name:     "stress_100_sequential_spawns",
 			Category: CategoryStress,
 			Sandbox:  true,
 			Timeout:  45 * time.Second,
@@ -533,6 +533,6 @@ func makeBuildDryDAGRun(n int) func(CustomRunContext) CustomRunResult {
 			return CustomRunResult{Message: "unexpected subprocesses during dry-run"}
 		}
 		// Cache priming creates the fixture and is not part of timed dry-run scaling.
-		return CustomRunResult{Passed: true, Duration: cold.Duration + hot.Duration, PeakRSSBytes: maxU64(cold.PeakRSSBytes, hot.PeakRSSBytes)}
+		return CustomRunResult{Passed: true, InvocationCount: 2, Duration: cold.Duration + hot.Duration, PeakRSSBytes: maxU64(cold.PeakRSSBytes, hot.PeakRSSBytes)}
 	}
 }

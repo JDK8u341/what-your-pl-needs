@@ -151,9 +151,21 @@ func buildCases41Fswalk() []TestCase {
 				e2 := os.Symlink(filepath.Join("..", "c"), filepath.Join(root, "a", "to_c"))
 				e3 := os.Symlink(filepath.Join("..", "a"), filepath.Join(root, "c", "to_a"))
 
+				// Only require a permission-denied result on hosts where this directory
+				// is actually unreadable (root and Windows ACLs need not honor 000).
+				blocked := filepath.Join(root, "restricted")
+				unreadable := false
+				if err := os.Mkdir(blocked, 0755); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				if err := os.Chmod(blocked, 0); err == nil {
+					defer os.Chmod(blocked, 0755)
+					_, err = os.ReadDir(blocked)
+					unreadable = os.IsPermission(err)
+				}
 				argv := append(append([]string(nil), ctx.BaseCmd...), "-L", ".")
 				res := ctx.RunProcess(argv, root, ctx.Env, nil, ctx.Timeout)
-				if e1 == nil && e2 == nil && e3 == nil {
+				if unreadable || e1 == nil && e2 == nil && e3 == nil {
 					if res.TimedOut || res.ExitCode != 1 || len(bytes.TrimSpace(res.Stderr)) == 0 {
 						return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1 + warning stderr, got code=%d timedOut=%v stderr=%q", res.ExitCode, res.TimedOut, res.Stderr), ExitCode: res.ExitCode}
 					}

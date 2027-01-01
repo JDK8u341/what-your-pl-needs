@@ -146,25 +146,12 @@ mode = "exit"
 				if res.ExitCode != 1 {
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("expected exit 1, got %d out=%s err=%s", res.ExitCode, res.Stdout, res.Stderr)}
 				}
-				var m map[string]any
-				if err := json.Unmarshal(res.Stdout, &m); err != nil {
-					return CustomRunResult{Passed: false, Message: err.Error()}
-				}
-				if int(m["total"].(float64)) != 6 || int(m["passed"].(float64)) != 1 || int(m["skipped"].(float64)) != 1 ||
-					int(m["failed"].(float64)) != 2 || int(m["timeout"].(float64)) != 1 || int(m["crashed"].(float64)) != 1 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("unexpected suite counts: %v", m)}
-				}
-
 				xmlBytes, err := os.ReadFile(junitPath)
 				if err != nil {
-					return CustomRunResult{Passed: false, Message: err.Error()}
+					return CustomRunResult{Message: err.Error()}
 				}
-				var parsed struct {
-					XMLName xml.Name `xml:"testsuite"`
-					Tests   int      `xml:"tests,attr"`
-				}
-				if err := xml.Unmarshal(xmlBytes, &parsed); err != nil || parsed.Tests != 6 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("invalid JUnit XML: err=%v xml=%s", err, xmlBytes)}
+				if err := verifyBenchSuiteReports(res.Stdout, xmlBytes, map[string]string{"t_tap_pass": "passed", "t_tap_skip": "skipped", "t_exit_fail": "failed", "t_crash": "crashed", "t_xml_chars": "failed", "t_timeout": "timeout"}); err != nil {
+					return CustomRunResult{Message: err.Error()}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration, PeakRSSBytes: res.PeakRSSBytes}
 			},
@@ -182,19 +169,20 @@ mode = "exit"
 					return CustomRunResult{Passed: false, Message: fmt.Sprintf("bench exit=%d err=%s", res.ExitCode, res.Stderr)}
 				}
 				var m map[string]any
-				_ = json.Unmarshal(res.Stdout, &m)
-				// Sorted: [10, 11, 12, 12, 13, 14, 100]
-				// Q1 (p=0.25, idx=1.5) = 11.5, Median (p=0.5, idx=3) = 12, Q3 (p=0.75, idx=4.5) = 13.5, IQR = 2.0
-				// Upper fence = 13.5 + 3.0 = 16.5 -> 100 is 1 outlier! Filtered mean = (10+11+12+12+13+14)/6 = 12.0
-				// Raw mean = 172/7 = 24.571428571428573, sample stddev = 33.2959314
-				// p95 (idx=0.95*6=5.7) = 14*0.3 + 100*0.7 = 74.2
-				if int(m["outliers"].(float64)) != 1 || int(m["filtered_count"].(float64)) != 6 ||
-					math.Abs(m["median_us"].(float64)-12.0) > 1e-6 ||
-					math.Abs(m["iqr_us"].(float64)-2.0) > 1e-6 ||
-					math.Abs(m["filtered_mean_us"].(float64)-12.0) > 1e-6 ||
-					math.Abs(m["mean_us"].(float64)-172.0/7.0) > 1e-6 ||
-					math.Abs(m["p95_us"].(float64)-74.2) > 1e-6 {
-					return CustomRunResult{Passed: false, Message: fmt.Sprintf("stats mismatch: %v", m)}
+				if err := json.Unmarshal(res.Stdout, &m); err != nil {
+					return CustomRunResult{Message: err.Error()}
+				}
+				mean := 172.0 / 7
+				var ss float64
+				for _, v := range []float64{10, 12, 11, 13, 12, 14, 100} {
+					ss += (v - mean) * (v - mean)
+				}
+				want := map[string]float64{"count": 7, "filtered_count": 6, "outliers": 1, "min_us": 10, "max_us": 100, "mean_us": mean, "stddev_us": math.Sqrt(ss / 6), "median_us": 12, "iqr_us": 2, "filtered_mean_us": 12, "p95_us": 74.2, "p99_us": 94.84}
+				for field, value := range want {
+					got, ok := m[field].(float64)
+					if !ok || math.Abs(got-value) > 1e-6 {
+						return CustomRunResult{Message: fmt.Sprintf("wrong %s: %v, want %v", field, m[field], value)}
+					}
 				}
 				return CustomRunResult{Passed: true, Duration: res.Duration}
 			},

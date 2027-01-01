@@ -590,7 +590,7 @@ func buildCases36ChronoTZ() []TestCase {
 		{
 			Name:        "stress_cron_leap_200y",
 			Category:    CategoryStress,
-			Description: "Jumping cron solver over 200+ years (`0 0 29 2 *` --count 50 skipping non-leap 2100 & 2200, PeakRSS <= M_base + 32 MiB, < 15s)",
+			Description: "Jumping cron solver over 200+ years (`0 0 29 2 *` --count 50 skipping non-leap 2100 & 2200, PeakRSS <= M_base + 32 MiB, 30s)",
 			Argv:        []string{"cron-next", "--expr", "0 0 29 2 *", "--tzfile", "ny.tzif", "--from", "2000-01-01T00:00:00Z", "--count", "50"},
 			Fixtures:    []FixtureFile{{RelPath: "ny.tzif", Content: nyTZ}},
 			Timeout:     30 * time.Second,

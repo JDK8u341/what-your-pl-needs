@@ -149,12 +149,23 @@ func buildDeepJSONPathTree(depth int) ([]byte, string, string) {
 	}
 	b.WriteByte('\n')
 
-	wantCodes := `["AB-100","XY-250","ZZ-499"]`
-	p100 := "$" + strings.Repeat("['child']", 100) + "['code']"
-	p250 := "$" + strings.Repeat("['child']", 250) + "['code']"
-	p499 := "$" + strings.Repeat("['child']", 499) + "['code']"
-	pb, _ := json.Marshal([]string{p100, p250, p499})
-	return b.Bytes(), wantCodes, string(pb)
+	var root map[string]any
+	if err := json.Unmarshal(b.Bytes(), &root); err != nil {
+		panic("invalid built-in deep JSONPath fixture")
+	}
+	var nodes []any
+	var paths []string
+	for d, node := 0, root; node != nil; d++ {
+		switch d {
+		case 100, 250, 499:
+			nodes = append(nodes, node)
+			paths = append(paths, "$"+strings.Repeat("['child']", d))
+		}
+		node, _ = node["child"].(map[string]any)
+	}
+	values, _ := json.Marshal(nodes)
+	normalized, _ := json.Marshal(paths)
+	return b.Bytes(), string(values), string(normalized)
 }
 
 func buildCases34JSONPathEval() []TestCase {
@@ -193,7 +204,7 @@ func buildCases34JSONPathEval() []TestCase {
 
 	escDoc := []byte(`{"a'b": 1, "c\\d": 2, "e\nf": 3, "中文": 4}`)
 
-	deepTree, deepWantCodes, deepWantPaths := buildDeepJSONPathTree(500)
+	deepTree, deepWantNodes, deepWantPaths := buildDeepJSONPathTree(500)
 	stressFilterPath := `$[?(@.active == true && @.score >= 50 || @.vip == true) && length(@.name) >= 5 && search(@.note, "ok-[0-9]+")].id`
 	smallIDs := expectedStressJSONPathIDs(2_000)
 	largeIDs := expectedStressJSONPathIDs(20_000)
@@ -441,20 +452,20 @@ func buildCases34JSONPathEval() []TestCase {
 			Name:        "stress_deep_descendant_500",
 			Category:    CategoryStress,
 			Description: "500-deep nested JSON tree queried with descendant filter + match() regex (values & --normalized-paths, PeakRSS <= M_base + 48 MiB, < 15s)",
-			Argv:        []string{"query", "--path", `$..[?@.tag == "target" && match(@.code, "^[A-Z]{2}-[0-9]+$")].code`},
+			Argv:        []string{"query", "--path", `$..[?@.tag == "target" && match(@.code, "^[A-Z]{2}-[0-9]+$")]`},
 			Stdin:       deepTree,
 			Timeout:     15 * time.Second,
 			Oracle: oracle.CustomFunc{
 				Label: "DeepDescendant500",
 				Fn: func(act oracle.Actual) oracle.Result {
-					if res := (oracle.CanonicalJSON{ExpectedJSON: deepWantCodes}).Verify(act); !res.Passed {
+					if res := (oracle.CanonicalJSON{ExpectedJSON: deepWantNodes}).Verify(act); !res.Passed {
 						res.Message = "values: " + res.Message
 						return res
 					}
 					if act.Invoke == nil {
 						return oracle.Result{Passed: false, Message: "missing Invoke callback"}
 					}
-					r, err := act.Invoke([]string{"query", "--normalized-paths", "--path", `$..[?@.tag == "target" && match(@.code, "^[A-Z]{2}-[0-9]+$")].code`}, deepTree)
+					r, err := act.Invoke([]string{"query", "--normalized-paths", "--path", `$..[?@.tag == "target" && match(@.code, "^[A-Z]{2}-[0-9]+$")]`}, deepTree)
 					if err != nil {
 						return oracle.Result{Passed: false, Message: err.Error()}
 					}

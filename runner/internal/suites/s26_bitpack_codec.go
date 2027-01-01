@@ -859,8 +859,8 @@ func buildCases26BitpackCodec() []TestCase {
 	largeVarEncSHA := sha256.Sum256(largeVarEnc)
 	largeVarDecSHA := sha256.Sum256([]byte(largeVarDec))
 
-	smallHufIn := buildSkewedTextPayload(100 * 1024)
-	largeHufIn := buildSkewedTextPayload(1024 * 1024)
+	smallHufIn := buildSkewedTextPayload(100_000)
+	largeHufIn := buildSkewedTextPayload(1_000_000)
 	smallHufSHA := sha256.Sum256(smallHufIn)
 	largeHufSHA := sha256.Sum256(largeHufIn)
 

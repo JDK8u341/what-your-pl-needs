@@ -254,8 +254,8 @@ func buildCases30AEADBox() []TestCase {
 	tamperBoxSealed := refBoxSeal(boxSecret, mustHex30(boxSaltHex), mustHex30(boxNonceHex), tamperPlain, []byte(boxAAD))
 
 	// Gate 2 stress payloads: N=200 KB vs 10N=2 MB
-	smallPayload := buildAEADStressPayload(200 * 1024)
-	largePayload := buildAEADStressPayload(2 * 1024 * 1024)
+	smallPayload := buildAEADStressPayload(200_000)
+	largePayload := buildAEADStressPayload(2_000_000)
 	smallPlainSHA := sha256.Sum256(smallPayload)
 	largePlainSHA := sha256.Sum256(largePayload)
 	stressKey := mustHex30(rfcKey282)
