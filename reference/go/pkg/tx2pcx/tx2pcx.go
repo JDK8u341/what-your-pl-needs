@@ -575,7 +575,7 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 			return
 		}
 		if rec.Status != shardCommitted {
-			updated := make(map[string][]mvccVersion)
+			updated := mapx.NewStringMap[[]mvccVersion]()
 			for _, wi := range rec.Writes {
 				prev, _ := s.versions.Get(wi.Key)
 				vers := append([]mvccVersion(nil), prev...)
@@ -602,7 +602,7 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 					_ = w.WriteSimple(503, []byte(`{"error":"version WAL write failed"}`))
 					return
 				}
-				updated[wi.Key] = vers
+				updated.Put(wi.Key, vers)
 			}
 			decided := *rec
 			decided.Status = shardCommitted
@@ -612,9 +612,9 @@ func (s *ShardServer) ServeHTTP(w *http1x.ResponseWriter, r *http1x.Request) {
 				_ = w.WriteSimple(503, []byte(`{"error":"commit WAL sync failed"}`))
 				return
 			}
-			for k, vers := range updated {
+			updated.ForEach(func(k string, vers []mvccVersion) {
 				s.versions.Put(k, vers)
-			}
+			})
 			s.txs.Put(txID, &decided)
 		}
 		s.mu.Unlock()
@@ -742,7 +742,7 @@ type Coordinator struct {
 	nextTxID        uint64
 	nextTS          uint64
 	safeReadTS      uint64
-	readPins        map[uint64]int // active shard reads and global snapshot requests
+	readPins        *mapx.Map[uint64, int] // active shard reads and global snapshot requests
 	inFlightCommits *mapx.Map[uint64, bool]
 	txs             *mapx.Map[uint64, *coordTxRecord]
 
@@ -781,7 +781,7 @@ func OpenCoordinator(dataDir string, shards []ShardSpec, faultPoint string) (*Co
 		shardIDs:        sids,
 		faultPoint:      faultPoint,
 		inFlightCommits: mapx.New[uint64, bool](u64Hash, u64Eq),
-		readPins:        make(map[uint64]int),
+		readPins:        mapx.New[uint64, int](u64Hash, u64Eq),
 		txs:             mapx.New[uint64, *coordTxRecord](u64Hash, u64Eq),
 		stopCh:          make(chan struct{}),
 	}
@@ -865,13 +865,16 @@ func (c *Coordinator) persistTxWAL(tx *coordTxRecord) error {
 // Pin a snapshot under c.mu before leaving it to perform network reads. This
 // also protects a GET that overlapped completion of its transaction.
 func (c *Coordinator) pinReadLocked(ts uint64) func() {
-	c.readPins[ts]++
+	count, _ := c.readPins.Get(ts)
+	c.readPins.Put(ts, count+1)
 	return func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		c.readPins[ts]--
-		if c.readPins[ts] == 0 {
-			delete(c.readPins, ts)
+		count, _ := c.readPins.Get(ts)
+		if count == 1 {
+			c.readPins.Delete(ts)
+		} else {
+			c.readPins.Put(ts, count-1)
 		}
 	}
 }
@@ -885,11 +888,11 @@ func (c *Coordinator) oldestReadLocked() uint64 {
 			oldest = tx.ReadTS
 		}
 	})
-	for ts := range c.readPins {
+	c.readPins.ForEach(func(ts uint64, _ int) {
 		if ts < oldest {
 			oldest = ts
 		}
-	}
+	})
 	return oldest
 }
 

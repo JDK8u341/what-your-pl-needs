@@ -59,7 +59,7 @@ type winPTYBackend struct {
 	killed    bool
 }
 
-func startPTYPlatform(spec suites.PTYRunSpec, cols, rows int) (ptyBackend, error) {
+func startPTYPlatform(_ context.Context, spec suites.PTYRunSpec, cols, rows int) (ptyBackend, error) {
 	if procCreatePseudoConsole.Find() != nil {
 		return nil, fmt.Errorf("CreatePseudoConsole not available on this Windows version")
 	}

@@ -52,8 +52,14 @@ func RenderTerminal(w io.Writer, rep *Report, opts RenderOptions) {
 	}
 	fmt.Fprintf(w, "Language : %s\n", langMeta)
 	if rep.Baseline.Calibrated {
-		fmt.Fprintf(w, "Baseline : M_base = %.2f MiB | T_boot = %.1f ms\n",
-			float64(rep.Baseline.MBaseBytes)/(1024*1024), rep.Baseline.TBootMS)
+		base := fmt.Sprintf("%.2f MiB", float64(rep.Baseline.MBaseBytes)/(1024*1024))
+		if rep.Baseline.MBaseLowerBytes != nil {
+			base = fmt.Sprintf("[%.2f, %.2f] MiB", float64(*rep.Baseline.MBaseLowerBytes)/(1024*1024), float64(rep.Baseline.MBaseBytes)/(1024*1024))
+		}
+		fmt.Fprintf(w, "Baseline : M_base = %s | T_boot = %.1f ms\n", base, rep.Baseline.TBootMS)
+		if rep.Baseline.RSSMethod == "linux-direct-wait4-uncertain" {
+			fmt.Fprintln(w, "RSS      : unsupported launcher architecture; direct wait4 has unknown pre-exec floor, intervals are conservative")
+		}
 	} else if rep.Baseline.Warning != "" {
 		fmt.Fprintf(w, "Baseline : %s\n", c(ansiYellow, rep.Baseline.Warning))
 	} else {
@@ -81,6 +87,9 @@ func RenderTerminal(w io.Writer, rep *Report, opts RenderOptions) {
 		}
 
 		rssStr := fmt.Sprintf("%7.2f MiB", float64(ch.PeakWorkingRSSBytes)/(1024*1024))
+		if ch.PeakWorkingRSSLowerBytes != nil {
+			rssStr = fmt.Sprintf("<=%.2f MiB", float64(ch.PeakWorkingRSSBytes)/(1024*1024))
+		}
 		if !ch.Build.OK {
 			rssStr = "        -"
 		}

@@ -72,18 +72,19 @@ type PTYRunSpec struct {
 
 // PTYOutcome records the rendered terminal state and process metrics after a PTY run.
 type PTYOutcome struct {
-	ExitCode     int
-	Duration     time.Duration
-	PeakRSSBytes uint64
-	TimedOut     bool
-	StartErr     error
-	ScriptErr    error
-	Lines        []string
-	CursorRow    int
-	CursorCol    int
-	InAltScreen  bool
-	Snapshot     string
-	RawOutput    []byte
+	ExitCode             int
+	Duration             time.Duration
+	PeakRSSBytes         uint64
+	PreExecRSSBoundBytes uint64 // harness-only bound; not a SUT measurement
+	TimedOut             bool
+	StartErr             error
+	ScriptErr            error
+	Lines                []string
+	CursorRow            int
+	CursorCol            int
+	InAltScreen          bool
+	Snapshot             string
+	RawOutput            []byte
 }
 
 // CustomSubcall records an auxiliary subprocess invocation performed during a CustomRun case.

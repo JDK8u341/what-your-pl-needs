@@ -29,15 +29,16 @@ type ProcessSpec struct {
 
 // ProcessResult holds the observed outputs, exit status, duration, and peak RSS of a child process.
 type ProcessResult struct {
-	ExitCode      int
-	Stdout        []byte
-	Stderr        []byte
-	Duration      time.Duration
-	PeakRSSBytes  uint64
-	TimedOut      bool
-	StartErr      error
-	StdoutErr     error
-	StdinWriteErr error
+	ExitCode             int
+	Stdout               []byte
+	Stderr               []byte
+	Duration             time.Duration
+	PeakRSSBytes         uint64
+	PreExecRSSBoundBytes uint64 // Linux: proven upper bound for the launcher address space
+	TimedOut             bool
+	StartErr             error
+	StdoutErr            error
+	StdinWriteErr        error
 }
 
 // resolveExecutable locates argv0 without stripping PATH, resolving relative paths containing

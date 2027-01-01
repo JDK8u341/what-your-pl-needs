@@ -66,7 +66,7 @@ func StartPTY(ctx context.Context, spec suites.PTYRunSpec) (*PTYSession, error) 
 		sessCtx, cancel = context.WithCancel(ctx)
 	}
 
-	backend, err := startPTYPlatform(spec, cols, rows)
+	backend, err := startPTYPlatform(sessCtx, spec, cols, rows)
 	if err != nil {
 		cancel()
 		return nil, err
@@ -268,12 +268,12 @@ func (s *PTYSession) WaitGrid(pred func(lines []string, row, col int) bool, time
 	}
 }
 
-func (s *PTYSession) Lines() []string       { return s.vt.Lines() }
-func (s *PTYSession) Cursor() (int, int)    { return s.vt.Cursor() }
-func (s *PTYSession) Snapshot() string      { return s.vt.Snapshot() }
-func (s *PTYSession) InAltScreen() bool     { return s.vt.InAltScreen() }
-func (s *PTYSession) SignalTerm() error     { return s.backend.SignalTerm() }
-func (s *PTYSession) Kill() error           { return s.backend.Kill() }
+func (s *PTYSession) Lines() []string    { return s.vt.Lines() }
+func (s *PTYSession) Cursor() (int, int) { return s.vt.Cursor() }
+func (s *PTYSession) Snapshot() string   { return s.vt.Snapshot() }
+func (s *PTYSession) InAltScreen() bool  { return s.vt.InAltScreen() }
+func (s *PTYSession) SignalTerm() error  { return s.backend.SignalTerm() }
+func (s *PTYSession) Kill() error        { return s.backend.Kill() }
 func (s *PTYSession) RawOutput() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -314,14 +314,15 @@ func (s *PTYSession) Wait(timeout time.Duration) suites.PTYOutcome {
 
 	s.mu.Lock()
 	out := suites.PTYOutcome{
-		ExitCode:    s.exitCode,
-		Duration:    time.Since(s.start),
-		PeakRSSBytes: s.peakRSS,
-		TimedOut:    s.timedOut,
-		Lines:       s.vt.Lines(),
-		InAltScreen: s.vt.InAltScreen(),
-		Snapshot:    s.vt.Snapshot(),
-		RawOutput:   append([]byte(nil), s.rawBuf.Bytes()...),
+		ExitCode:             s.exitCode,
+		Duration:             time.Since(s.start),
+		PeakRSSBytes:         s.peakRSS,
+		PreExecRSSBoundBytes: backendRSSBound(s.backend),
+		TimedOut:             s.timedOut,
+		Lines:                s.vt.Lines(),
+		InAltScreen:          s.vt.InAltScreen(),
+		Snapshot:             s.vt.Snapshot(),
+		RawOutput:            append([]byte(nil), s.rawBuf.Bytes()...),
 	}
 	out.CursorRow, out.CursorCol = s.vt.Cursor()
 	s.mu.Unlock()

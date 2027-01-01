@@ -5,19 +5,15 @@ package harness
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
-	"os/exec"
-	"runtime"
 	"sync"
-	"syscall"
 	"time"
 )
 
 // RunProcess executes a child process on Unix (Linux/macOS) in its own process group so
-// timeouts terminate the entire descendant tree, and collects kernel-reported Peak RSS from rusage.Maxrss. On Linux this may
-// include pre-exec memory; see docs/LINUX_RSS.md.
+// timeouts terminate the entire descendant tree. On Linux the isolated launcher
+// also supplies a verified bound on any pre-exec RSS contribution.
 func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 	if len(spec.Argv) == 0 {
 		return ProcessResult{StartErr: fmt.Errorf("empty argv")}
@@ -32,35 +28,22 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		return ProcessResult{TimedOut: true}
 	}
 
-	cmd := exec.Command(exePath, spec.Argv[1:]...)
-	cmd.Dir = spec.WorkDir
-	cmd.Env = buildEnvList(spec.Env, spec.UnsetEnv)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return ProcessResult{StartErr: fmt.Errorf("stdin pipe: %w", err)}
-	}
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return ProcessResult{StartErr: fmt.Errorf("stdout pipe: %w", err)}
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		return ProcessResult{StartErr: fmt.Errorf("stderr pipe: %w", err)}
-	}
-
 	if spec.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, spec.Timeout)
 		defer cancel()
 	}
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	child, stdinPipe, stdoutPipe, stderrPipe, err := startUnixPiped(ctx, exePath, spec.Argv[1:], spec.WorkDir, buildEnvList(spec.Env, spec.UnsetEnv))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ProcessResult{TimedOut: true, ExitCode: -1, Duration: time.Since(start)}
+		}
 		return ProcessResult{StartErr: fmt.Errorf("start %q: %w", exePath, err)}
 	}
+	defer stdoutPipe.Close()
+	defer stderrPipe.Close()
+	defer stdinPipe.Close()
 
 	var closeStdinOnce sync.Once
 	closeStdin := func() {
@@ -104,25 +87,14 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 
 	waitCh := make(chan waitOutcome, 1)
 	go func() {
-		// Drain pipes before Wait as required by os/exec.Cmd.StdoutPipe contract.
 		so := <-stdoutCh
 		se := <-stderrCh
-		// EOF on both output streams does not imply the child has finished
-		// reading stdin. Wait reaps the process and closes its remaining pipes.
-		werr := cmd.Wait()
+		code, peak, _ := child.wait()
+		closeStdin()
 		stdinErr := <-stdinErrCh
-		var peak uint64
-		if cmd.ProcessState != nil {
-			if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && ru.Maxrss > 0 {
-				peak = uint64(ru.Maxrss)
-				if runtime.GOOS != "darwin" {
-					peak *= 1024 // Linux/BSD report KiB; Darwin reports bytes.
-				}
-			}
-		}
 		waitCh <- waitOutcome{
 			peakRSS:   peak,
-			waitErr:   werr,
+			exitCode:  code,
 			stdout:    so.data,
 			stdoutErr: so.err,
 			stderr:    se,
@@ -130,29 +102,24 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		}
 	}()
 
-	var res ProcessResult
-	var waitErr error
+	res := ProcessResult{PreExecRSSBoundBytes: child.preExecBound, ExitCode: -1}
 	select {
 	case out := <-waitCh:
 		res.Duration = time.Since(start)
 		res.PeakRSSBytes = out.peakRSS
-		waitErr = out.waitErr
+		res.ExitCode = out.exitCode
 		res.Stdout = out.stdout
 		res.StdoutErr = out.stdoutErr
 		res.Stderr = out.stderr
 		res.StdinWriteErr = out.stdinErr
 	case <-ctx.Done():
 		res.TimedOut = true
-		if cmd.Process != nil {
-			// Kill the entire process group.
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			_ = cmd.Process.Kill()
-		}
+		child.kill()
 		closeStdin()
 		select {
 		case out := <-waitCh:
 			res.PeakRSSBytes = out.peakRSS
-			waitErr = out.waitErr
+			res.ExitCode = out.exitCode
 			res.Stdout = out.stdout
 			res.StdoutErr = out.stdoutErr
 			res.Stderr = out.stderr
@@ -162,21 +129,12 @@ func RunProcess(ctx context.Context, spec ProcessSpec) ProcessResult {
 		res.Duration = time.Since(start)
 	}
 
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			res.ExitCode = exitErr.ExitCode()
-		} else {
-			res.ExitCode = -1
-		}
-	}
-
 	return res
 }
 
 type waitOutcome struct {
 	peakRSS   uint64
-	waitErr   error
+	exitCode  int
 	stdout    []byte
 	stdoutErr error
 	stderr    []byte

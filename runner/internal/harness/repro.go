@@ -65,33 +65,35 @@ type ReproSubcall struct {
 
 // ReproMeta is serialized as meta.json inside .wypn-repro/<id>-<case>/.
 type ReproMeta struct {
-	ChallengeID      int                `json:"challenge_id"`
-	Slug             string             `json:"slug"`
-	CaseName         string             `json:"case_name"`
-	Category         string             `json:"category"`
-	Gate             int                `json:"gate"`
-	Command          []string           `json:"command"`
-	EnvOverrides     map[string]string  `json:"env_overrides,omitempty"`
-	UnsetEnv         []string           `json:"unset_env,omitempty"`
-	ExitCode         int                `json:"exit_code"`
-	DurationMS       float64            `json:"duration_ms"`
-	PeakRSSBytes     uint64             `json:"peak_rss_bytes"`
-	TimedOut         bool               `json:"timed_out"`
-	Oracle           string             `json:"oracle,omitempty"`
-	FailureReason    string             `json:"failure_reason"`
-	InvocationCount  int                `json:"invocation_count,omitempty"`
-	FailedInvocation string             `json:"failed_invocation,omitempty"`
-	StdinStreamed    bool               `json:"stdin_streamed,omitempty"`
-	StdinBytes       int64              `json:"stdin_bytes,omitempty"`
-	StdinSHA256      string             `json:"stdin_sha256,omitempty"`
-	StdinTruncated   bool               `json:"stdin_truncated,omitempty"`
-	StdinSampleFile  string             `json:"stdin_sample_file,omitempty"`
-	SandboxDir       string             `json:"sandbox_dir,omitempty"`
-	SandboxFiles     []string           `json:"sandbox_files,omitempty"`
-	SandboxOmitted   []ReproOmittedFile `json:"sandbox_omitted,omitempty"`
-	Subcalls         []ReproSubcallMeta `json:"subcalls,omitempty"`
-	Notes            []string           `json:"notes,omitempty"`
-	CreatedAt        string             `json:"created_at"`
+	ChallengeID       int                `json:"challenge_id"`
+	Slug              string             `json:"slug"`
+	CaseName          string             `json:"case_name"`
+	Category          string             `json:"category"`
+	Gate              int                `json:"gate"`
+	Command           []string           `json:"command"`
+	EnvOverrides      map[string]string  `json:"env_overrides,omitempty"`
+	UnsetEnv          []string           `json:"unset_env,omitempty"`
+	ExitCode          int                `json:"exit_code"`
+	DurationMS        float64            `json:"duration_ms"`
+	PeakRSSBytes      uint64             `json:"peak_rss_bytes"`
+	PeakRSSLowerBytes *uint64            `json:"peak_rss_lower_bytes,omitempty"`
+	RSSIndeterminate  bool               `json:"rss_indeterminate,omitempty"`
+	TimedOut          bool               `json:"timed_out"`
+	Oracle            string             `json:"oracle,omitempty"`
+	FailureReason     string             `json:"failure_reason"`
+	InvocationCount   int                `json:"invocation_count,omitempty"`
+	FailedInvocation  string             `json:"failed_invocation,omitempty"`
+	StdinStreamed     bool               `json:"stdin_streamed,omitempty"`
+	StdinBytes        int64              `json:"stdin_bytes,omitempty"`
+	StdinSHA256       string             `json:"stdin_sha256,omitempty"`
+	StdinTruncated    bool               `json:"stdin_truncated,omitempty"`
+	StdinSampleFile   string             `json:"stdin_sample_file,omitempty"`
+	SandboxDir        string             `json:"sandbox_dir,omitempty"`
+	SandboxFiles      []string           `json:"sandbox_files,omitempty"`
+	SandboxOmitted    []ReproOmittedFile `json:"sandbox_omitted,omitempty"`
+	Subcalls          []ReproSubcallMeta `json:"subcalls,omitempty"`
+	Notes             []string           `json:"notes,omitempty"`
+	CreatedAt         string             `json:"created_at"`
 }
 
 // ReproBundle holds all artifacts to write on a test case failure.
