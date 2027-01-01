@@ -1,0 +1,87 @@
+package procx
+
+import (
+	"bytes"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("PROCX_TEST_HELPER") == "1" {
+		mode := os.Getenv("PROCX_HELPER_MODE")
+		switch mode {
+		case "flood_err_then_out":
+			errData := bytes.Repeat([]byte("E"), 1024*1024)
+			outData := bytes.Repeat([]byte("O"), 1024*1024)
+			_, _ = os.Stderr.Write(errData)
+			_, _ = os.Stdout.Write(outData)
+			os.Exit(0)
+		case "coop_wait_stdin":
+			_, _ = io.ReadAll(os.Stdin)
+			_, _ = os.Stdout.WriteString("graceful_bye\n")
+			os.Exit(0)
+		case "ignore_grace":
+			time.Sleep(5 * time.Second)
+			os.Exit(0)
+		}
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+func TestSuperviseDualPipeAndTimeouts(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseEnv := append(os.Environ(), "PROCX_TEST_HELPER=1")
+
+	rep, err := Supervise(SuperviseSpec{
+		Cmd: []string{exe},
+		Env: append(append([]string(nil), baseEnv...), "PROCX_HELPER_MODE=flood_err_then_out"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rep.OK || rep.StdoutLen != 1048576 || rep.StderrLen != 1048576 {
+		t.Fatalf("unexpected flood report: %+v", rep)
+	}
+
+	repTerm, err := Supervise(SuperviseSpec{
+		Cmd:       []string{exe},
+		Env:       append(append([]string(nil), baseEnv...), "PROCX_HELPER_MODE=coop_wait_stdin"),
+		TimeoutMS: 200,
+		GraceMS:   2000,
+		GraceSet:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repTerm.Reason != "timeout_term" || repTerm.OK {
+		t.Fatalf("expected timeout_term, got %+v", repTerm)
+	}
+
+	repKill, err := Supervise(SuperviseSpec{
+		Cmd:       []string{exe},
+		Env:       append(append([]string(nil), baseEnv...), "PROCX_HELPER_MODE=ignore_grace"),
+		TimeoutMS: 180,
+		GraceMS:   200,
+		GraceSet:  true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repKill.Reason != "timeout_kill" || repKill.OK {
+		t.Fatalf("expected timeout_kill, got %+v", repKill)
+	}
+
+	var outBuf, errBuf bytes.Buffer
+	code := CLI([]string{"--timeout-ms", "-1", "--", exe}, &outBuf, &errBuf)
+	if code != 2 || strings.TrimSpace(errBuf.String()) == "" {
+		t.Fatalf("expected CLI code 2, got %d stderr=%q", code, errBuf.String())
+	}
+}

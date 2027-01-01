@@ -106,6 +106,7 @@ type ReproBundle struct {
 	SandboxFixtures []suites.FixtureFile
 	SandboxSetupFS  func(dir string) error
 	Subcalls        []ReproSubcall
+	Notes           []string
 }
 
 // WriteReproBundle persists a replayable failure bundle into <reproRoot>/<id>-<safe_case>/.
@@ -132,6 +133,9 @@ func WriteReproBundle(reproRoot string, bundle ReproBundle) (string, error) {
 	}
 
 	meta := bundle.Meta
+	if len(bundle.Notes) > 0 {
+		meta.Notes = append(meta.Notes, bundle.Notes...)
+	}
 	if meta.CreatedAt == "" {
 		meta.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}

@@ -12,8 +12,8 @@ import (
 
 func TestStage4SuitesStructuralIntegrity(t *testing.T) {
 	all := DefaultRegistry().All()
-	if len(all) != 40 {
-		t.Fatalf("DefaultRegistry has %d suites, want 40 (#01-#40)", len(all))
+	if len(all) < 40 {
+		t.Fatalf("DefaultRegistry has %d suites, want at least 40 (#01-#40)", len(all))
 	}
 
 	stage4, err := DefaultRegistry().Select("31-40")
@@ -86,20 +86,8 @@ func TestStage4SuitesStructuralIntegrity(t *testing.T) {
 			} else {
 				gate2Count++
 			}
-			if tc.Oracle == nil && tc.StdoutConsumer == nil {
-				t.Fatalf("suite #%02d/%s has neither Oracle nor StdoutConsumer", s.ID, tc.Name)
-			}
-
-			// Guard Windows CreateProcessW 32,767-char command-line limit.
-			argvLen := len(strings.Join(tc.Argv, " "))
-			if argvLen > 26000 {
-				t.Fatalf("suite #%02d/%s argv length %d exceeds safe Windows command-line budget (26000)", s.ID, tc.Name, argvLen)
-			}
-			if tc.Stress != nil && tc.Stress.Scaling != nil {
-				smallLen := len(strings.Join(tc.Stress.Scaling.SmallArgv, " "))
-				if smallLen > 26000 {
-					t.Fatalf("suite #%02d/%s small argv length %d exceeds safe Windows command-line budget (26000)", s.ID, tc.Name, smallLen)
-				}
+			if err := ValidateTestCase(s.ID, tc); err != nil {
+				t.Fatal(err)
 			}
 		}
 		if gate1Count == 0 {

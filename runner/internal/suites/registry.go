@@ -51,6 +51,7 @@ type ScalingSpec struct {
 	SmallSetupFS        func(dir string) error
 	SmallTimeout        time.Duration
 	SmallOracle         oracle.Oracle
+	SmallCustomRun      func(ctx CustomRunContext) CustomRunResult
 
 	// MaxRatio is rho_max in: (T(10N) - T_boot) / max(T(N) - T_boot, MinBaseDuration) <= rho_max.
 	MaxRatio float64
@@ -107,6 +108,10 @@ type TestCase struct {
 
 	Timeout time.Duration
 	Oracle  oracle.Oracle
+
+	// CustomRun optionally replaces single-shot RunProcess+Oracle execution with custom
+	// protocol, cluster, PTY, or FFI harness logic while preserving sandbox/env/timeout/RSS/repro invariants.
+	CustomRun func(ctx CustomRunContext) CustomRunResult
 
 	// MaxWorkingRSSBytes enforces PeakRSS <= M_base + MaxWorkingRSSBytes when > 0,
 	// checked uniformly for BOTH Gate 1 (e.g. adversarial zip/length bombs) and Gate 2 cases.

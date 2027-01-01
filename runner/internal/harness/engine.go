@@ -465,6 +465,7 @@ type caseRunArtifacts struct {
 	expectedText     string
 	actualBytes      []byte
 	failedInvocation string
+	notes            []string
 }
 
 func (r *Runner) writeCaseRepro(s suites.ChallengeSuite, caseName string, cr CaseResult, art caseRunArtifacts) string {
@@ -500,6 +501,7 @@ func (r *Runner) writeCaseRepro(s suites.ChallengeSuite, caseName string, cr Cas
 		SandboxFixtures: art.tc.Fixtures,
 		SandboxSetupFS:  art.tc.SetupFS,
 		Subcalls:        art.subcalls,
+		Notes:           art.notes,
 	}
 
 	if art.stdinCap != nil {
@@ -601,180 +603,344 @@ func (r *Runner) runSingleCaseInternal(
 		}
 	}
 
-	// One shared case deadline covers primary execution AND every secondary act.Invoke sub-call.
+	// One shared case deadline covers primary execution AND every secondary act.Invoke / CustomRun sub-call.
 	caseDeadline := time.Now().Add(timeout)
-
-	var stdinGen func(w io.Writer) error
-	if tc.StdinGen != nil {
-		capWriter := newStdinStreamCapturer()
-		art.stdinCap = capWriter
-		origGen := tc.StdinGen
-		stdinGen = func(w io.Writer) error {
-			return origGen(io.MultiWriter(w, capWriter))
-		}
-	}
-
-	procRes := RunProcess(ctx, ProcessSpec{
-		Argv:           argv,
-		CommandBaseDir: r.Config.ResolvedWorkDir(),
-		WorkDir:        workDir,
-		Env:            env,
-		UnsetEnv:       tc.UnsetEnv,
-		Stdin:          tc.Stdin,
-		StdinGen:       stdinGen,
-		StdoutConsumer: tc.StdoutConsumer,
-		Timeout:        timeout,
-	})
-	art.procRes = procRes
-
-	cr.ExitCode = procRes.ExitCode
-	cr.TimedOut = procRes.TimedOut
-	cr.Duration = procRes.Duration
-	cr.DurationMS = durationMS(procRes.Duration)
-	cr.PeakRSSBytes = procRes.PeakRSSBytes
-	cr.WorkingRSSBytes = workingRSS(procRes.PeakRSSBytes, baseline.MBaseBytes)
 
 	var expectedText string
 	var actualBytes []byte
 	var subcalls []ReproSubcall
-	anySubTimedOut := false
-	firstTimedOutSubIdx := 0
 
-	switch {
-	case procRes.StartErr != nil:
-		cr.Passed = false
-		cr.Message = fmt.Sprintf("failed to start process: %v", procRes.StartErr)
-		actualBytes = procRes.Stdout
-	case procRes.TimedOut:
-		cr.Passed = false
-		cr.Message = fmt.Sprintf("timed out after %s", timeout)
-		actualBytes = procRes.Stdout
-	case procRes.StdoutErr != nil:
-		cr.Passed = false
-		cr.Message = fmt.Sprintf("stdout stream verification failed: %v", procRes.StdoutErr)
-		actualBytes = procRes.Stdout
-	case tc.Oracle != nil:
-		invokeFn := func(subArgv []string, subStdin []byte) (oracle.Actual, error) {
-			fullArgv := make([]string, 0, len(baseCmd)+len(subArgv))
-			fullArgv = append(fullArgv, baseCmd...)
-			fullArgv = append(fullArgv, subArgv...)
+	if tc.CustomRun != nil {
+		if cr.Oracle == "" {
+			cr.Oracle = "CustomRun"
+		}
+		ctxCase, cancelCase := context.WithDeadline(ctx, caseDeadline)
+		defer cancelCase()
 
-			subIdx := len(subcalls) + 1
-			rem := time.Until(caseDeadline)
-			if rem <= 0 {
-				anySubTimedOut = true
-				if firstTimedOutSubIdx == 0 {
-					firstTimedOutSubIdx = subIdx
+		var managedMu sync.Mutex
+		var managedProcs []suites.ManagedProc
+		// Registered AFTER prepareSandbox's defer cleanup(), so LIFO order kills & waits
+		// all still-open ManagedProcs BEFORE sandbox directory removal.
+		defer func() {
+			managedMu.Lock()
+			procs := append([]suites.ManagedProc(nil), managedProcs...)
+			managedMu.Unlock()
+			for _, p := range procs {
+				if p != nil {
+					_ = p.Kill()
+					_ = p.Wait(2 * time.Second)
 				}
-				subcalls = append(subcalls, ReproSubcall{
-					Index:    subIdx,
-					Command:  fullArgv,
-					ExitCode: -1,
-					TimedOut: true,
-					Stdin:    append([]byte(nil), subStdin...),
+			}
+		}()
+
+		cctx := suites.CustomRunContext{
+			Ctx:            ctxCase,
+			BaseCmd:        append([]string(nil), baseCmd...),
+			WorkDir:        workDir,
+			CommandBaseDir: r.Config.ResolvedWorkDir(),
+			Env:            cloneMap(env),
+			UnsetEnv:       append([]string(nil), tc.UnsetEnv...),
+			Timeout:        timeout,
+			Deadline:       caseDeadline,
+			MBaseBytes:     baseline.MBaseBytes,
+			TBoot:          baseline.TBoot,
+			RunProcess: func(subArgv []string, subWorkDir string, subEnv map[string]string, stdin []byte, subTimeout time.Duration) suites.SubprocessOutcome {
+				if subWorkDir == "" {
+					subWorkDir = workDir
+				}
+				rem := time.Until(caseDeadline)
+				if rem <= 0 {
+					return suites.SubprocessOutcome{ExitCode: -1, TimedOut: true}
+				}
+				effTimeout := subTimeout
+				if effTimeout <= 0 || effTimeout > rem {
+					effTimeout = rem
+				}
+				pRes := RunProcess(ctxCase, ProcessSpec{
+					Argv:           subArgv,
+					CommandBaseDir: r.Config.ResolvedWorkDir(),
+					WorkDir:        subWorkDir,
+					Env:            mergeEnv(env, subEnv),
+					UnsetEnv:       tc.UnsetEnv,
+					Stdin:          stdin,
+					Timeout:        effTimeout,
 				})
-				return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d exceeded shared case timeout (%s)", subIdx, timeout)
-			}
-
-			subRes := RunProcess(ctx, ProcessSpec{
-				Argv:           fullArgv,
-				CommandBaseDir: r.Config.ResolvedWorkDir(),
-				WorkDir:        workDir,
-				Env:            env,
-				UnsetEnv:       tc.UnsetEnv,
-				Stdin:          subStdin,
-				Timeout:        rem,
-			})
-
-			rec := ReproSubcall{
-				Index:        subIdx,
-				Command:      fullArgv,
-				ExitCode:     subRes.ExitCode,
-				Duration:     subRes.Duration,
-				PeakRSSBytes: subRes.PeakRSSBytes,
-				TimedOut:     subRes.TimedOut,
-				Stdin:        append([]byte(nil), subStdin...),
-				Stdout:       subRes.Stdout,
-				Stderr:       subRes.Stderr,
-			}
-			if subRes.StartErr != nil {
-				rec.StartErr = subRes.StartErr.Error()
-			}
-			subcalls = append(subcalls, rec)
-
-			if subRes.StartErr != nil {
-				return oracle.Actual{}, subRes.StartErr
-			}
-			if subRes.TimedOut {
-				anySubTimedOut = true
-				if firstTimedOutSubIdx == 0 {
-					firstTimedOutSubIdx = subIdx
+				return suites.SubprocessOutcome{
+					ExitCode:     pRes.ExitCode,
+					Stdout:       pRes.Stdout,
+					Stderr:       pRes.Stderr,
+					Duration:     pRes.Duration,
+					PeakRSSBytes: pRes.PeakRSSBytes,
+					TimedOut:     pRes.TimedOut,
+					StartErr:     pRes.StartErr,
 				}
-				return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d timed out (shared case timeout %s)", subIdx, timeout)
-			}
-			return oracle.Actual{
-				Stdout:   subRes.Stdout,
-				Stderr:   subRes.Stderr,
-				ExitCode: subRes.ExitCode,
-				WorkDir:  workDir,
-			}, nil
+			},
+			StartManaged: func(spec suites.ManagedProcSpec) (suites.ManagedProc, error) {
+				resolved := spec
+				if resolved.CommandBaseDir == "" {
+					resolved.CommandBaseDir = r.Config.ResolvedWorkDir()
+				}
+				if resolved.WorkDir == "" {
+					resolved.WorkDir = workDir
+				}
+				resolved.Env = mergeEnv(env, spec.Env)
+				if resolved.UnsetEnv == nil {
+					resolved.UnsetEnv = tc.UnsetEnv
+				}
+				mp, err := StartManagedProc(ctxCase, resolved)
+				if err != nil {
+					return nil, err
+				}
+				managedMu.Lock()
+				managedProcs = append(managedProcs, mp)
+				managedMu.Unlock()
+				return mp, nil
+			},
+			RunPTY: func(spec suites.PTYRunSpec) suites.PTYOutcome {
+				resolved := spec
+				if resolved.CommandBaseDir == "" {
+					resolved.CommandBaseDir = r.Config.ResolvedWorkDir()
+				}
+				if resolved.WorkDir == "" {
+					resolved.WorkDir = workDir
+				}
+				resolved.Env = mergeEnv(env, spec.Env)
+				if resolved.UnsetEnv == nil {
+					resolved.UnsetEnv = tc.UnsetEnv
+				}
+				rem := time.Until(caseDeadline)
+				if rem <= 0 {
+					return suites.PTYOutcome{ExitCode: -1, TimedOut: true}
+				}
+				if resolved.Timeout <= 0 || resolved.Timeout > rem {
+					resolved.Timeout = rem
+				}
+				return RunPTY(ctxCase, resolved)
+			},
+			EnsureCCompiler:   EnsureCCompiler,
+			BuildCFixtureExec: BuildCFixtureExec,
+			BuildCFixtureLib:  BuildCFixtureLib,
 		}
-		oRes := tc.Oracle.Verify(oracle.Actual{
-			Stdout:   procRes.Stdout,
-			Stderr:   procRes.Stderr,
-			ExitCode: procRes.ExitCode,
-			WorkDir:  workDir,
-			Invoke:   invokeFn,
-		})
-		cr.Passed = oRes.Passed
-		cr.Message = oRes.Message
-		expectedText = oRes.Expected
-		if oRes.Actual != "" {
-			actualBytes = []byte(oRes.Actual)
-		} else {
-			actualBytes = procRes.Stdout
-		}
-	default:
-		// If no Oracle is supplied (e.g., streaming consumer case), require exit code 0.
-		if procRes.ExitCode != 0 {
-			cr.Passed = false
-			cr.Message = fmt.Sprintf("expected exit code 0, got %d", procRes.ExitCode)
-			expectedText = "exit=0"
-			actualBytes = procRes.Stdout
-		} else {
-			cr.Passed = true
-			cr.Message = "ok"
-		}
-	}
 
-	// Aggregate metrics across primary + all secondary act.Invoke sub-calls:
-	//   PeakRSSBytes    = max(primary, all subcalls)
-	//   Duration        = sum(primary, all subcalls)
-	//   InvocationCount = 1 + len(subcalls)
-	//   TimedOut        = primary.TimedOut || any(subcall.TimedOut)
-	if len(subcalls) > 0 {
-		totalDur := procRes.Duration
-		maxPeak := procRes.PeakRSSBytes
-		for _, sc := range subcalls {
-			totalDur += sc.Duration
-			if sc.PeakRSSBytes > maxPeak {
-				maxPeak = sc.PeakRSSBytes
-			}
+		cres := tc.CustomRun(cctx)
+		cr.ExitCode = cres.ExitCode
+		cr.TimedOut = cres.TimedOut || ctxCase.Err() == context.DeadlineExceeded
+		cr.Duration = cres.Duration
+		cr.DurationMS = durationMS(cres.Duration)
+		cr.PeakRSSBytes = cres.PeakRSSBytes
+		cr.WorkingRSSBytes = workingRSS(cres.PeakRSSBytes, baseline.MBaseBytes)
+		if cres.InvocationCount > 0 {
+			cr.InvocationCount = cres.InvocationCount
+		} else {
+			cr.InvocationCount = 1
 		}
-		cr.Duration = totalDur
-		cr.DurationMS = durationMS(totalDur)
-		cr.PeakRSSBytes = maxPeak
-		cr.WorkingRSSBytes = workingRSS(maxPeak, baseline.MBaseBytes)
-		cr.InvocationCount = 1 + len(subcalls)
-		if anySubTimedOut {
-			cr.TimedOut = true
+		cr.Passed = cres.Passed
+		cr.Message = cres.Message
+		if cr.TimedOut && cr.Passed {
 			cr.Passed = false
 			if cr.Message == "" || cr.Message == "ok" {
-				cr.Message = fmt.Sprintf("subcall_%d timed out (shared case timeout %s)", firstTimedOutSubIdx, timeout)
+				cr.Message = fmt.Sprintf("timed out after %s", timeout)
 			}
-			art.failedInvocation = fmt.Sprintf("subcall_%d", firstTimedOutSubIdx)
-		} else if !cr.Passed {
-			art.failedInvocation = fmt.Sprintf("subcall_%d", len(subcalls))
+		}
+
+		art.procRes = ProcessResult{
+			ExitCode:     cr.ExitCode,
+			Duration:     cr.Duration,
+			PeakRSSBytes: cr.PeakRSSBytes,
+			TimedOut:     cr.TimedOut,
+			Stderr:       cres.Stderr,
+		}
+		expectedText = cres.ExpectedText
+		actualBytes = cres.ActualBytes
+		art.notes = append([]string(nil), cres.Notes...)
+		for i, sc := range cres.Subcalls {
+			idx := sc.Index
+			if idx <= 0 {
+				idx = i + 1
+			}
+			subcalls = append(subcalls, ReproSubcall{
+				Index:        idx,
+				Command:      sc.Command,
+				ExitCode:     sc.ExitCode,
+				Duration:     sc.Duration,
+				PeakRSSBytes: sc.PeakRSSBytes,
+				TimedOut:     sc.TimedOut,
+				StartErr:     sc.StartErr,
+				Stdin:        sc.Stdin,
+				Stdout:       sc.Stdout,
+				Stderr:       sc.Stderr,
+			})
+		}
+	} else {
+		var stdinGen func(w io.Writer) error
+		if tc.StdinGen != nil {
+			capWriter := newStdinStreamCapturer()
+			art.stdinCap = capWriter
+			origGen := tc.StdinGen
+			stdinGen = func(w io.Writer) error {
+				return origGen(io.MultiWriter(w, capWriter))
+			}
+		}
+
+		procRes := RunProcess(ctx, ProcessSpec{
+			Argv:           argv,
+			CommandBaseDir: r.Config.ResolvedWorkDir(),
+			WorkDir:        workDir,
+			Env:            env,
+			UnsetEnv:       tc.UnsetEnv,
+			Stdin:          tc.Stdin,
+			StdinGen:       stdinGen,
+			StdoutConsumer: tc.StdoutConsumer,
+			Timeout:        timeout,
+		})
+		art.procRes = procRes
+
+		cr.ExitCode = procRes.ExitCode
+		cr.TimedOut = procRes.TimedOut
+		cr.Duration = procRes.Duration
+		cr.DurationMS = durationMS(procRes.Duration)
+		cr.PeakRSSBytes = procRes.PeakRSSBytes
+		cr.WorkingRSSBytes = workingRSS(procRes.PeakRSSBytes, baseline.MBaseBytes)
+
+		anySubTimedOut := false
+		firstTimedOutSubIdx := 0
+
+		switch {
+		case procRes.StartErr != nil:
+			cr.Passed = false
+			cr.Message = fmt.Sprintf("failed to start process: %v", procRes.StartErr)
+			actualBytes = procRes.Stdout
+		case procRes.TimedOut:
+			cr.Passed = false
+			cr.Message = fmt.Sprintf("timed out after %s", timeout)
+			actualBytes = procRes.Stdout
+		case procRes.StdoutErr != nil:
+			cr.Passed = false
+			cr.Message = fmt.Sprintf("stdout stream verification failed: %v", procRes.StdoutErr)
+			actualBytes = procRes.Stdout
+		case tc.Oracle != nil:
+			invokeFn := func(subArgv []string, subStdin []byte) (oracle.Actual, error) {
+				fullArgv := make([]string, 0, len(baseCmd)+len(subArgv))
+				fullArgv = append(fullArgv, baseCmd...)
+				fullArgv = append(fullArgv, subArgv...)
+
+				subIdx := len(subcalls) + 1
+				rem := time.Until(caseDeadline)
+				if rem <= 0 {
+					anySubTimedOut = true
+					if firstTimedOutSubIdx == 0 {
+						firstTimedOutSubIdx = subIdx
+					}
+					subcalls = append(subcalls, ReproSubcall{
+						Index:    subIdx,
+						Command:  fullArgv,
+						ExitCode: -1,
+						TimedOut: true,
+						Stdin:    append([]byte(nil), subStdin...),
+					})
+					return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d exceeded shared case timeout (%s)", subIdx, timeout)
+				}
+
+				subRes := RunProcess(ctx, ProcessSpec{
+					Argv:           fullArgv,
+					CommandBaseDir: r.Config.ResolvedWorkDir(),
+					WorkDir:        workDir,
+					Env:            env,
+					UnsetEnv:       tc.UnsetEnv,
+					Stdin:          subStdin,
+					Timeout:        rem,
+				})
+
+				rec := ReproSubcall{
+					Index:        subIdx,
+					Command:      fullArgv,
+					ExitCode:     subRes.ExitCode,
+					Duration:     subRes.Duration,
+					PeakRSSBytes: subRes.PeakRSSBytes,
+					TimedOut:     subRes.TimedOut,
+					Stdin:        append([]byte(nil), subStdin...),
+					Stdout:       subRes.Stdout,
+					Stderr:       subRes.Stderr,
+				}
+				if subRes.StartErr != nil {
+					rec.StartErr = subRes.StartErr.Error()
+				}
+				subcalls = append(subcalls, rec)
+
+				if subRes.StartErr != nil {
+					return oracle.Actual{}, subRes.StartErr
+				}
+				if subRes.TimedOut {
+					anySubTimedOut = true
+					if firstTimedOutSubIdx == 0 {
+						firstTimedOutSubIdx = subIdx
+					}
+					return oracle.Actual{}, fmt.Errorf("round-trip invocation #%d timed out (shared case timeout %s)", subIdx, timeout)
+				}
+				return oracle.Actual{
+					Stdout:   subRes.Stdout,
+					Stderr:   subRes.Stderr,
+					ExitCode: subRes.ExitCode,
+					WorkDir:  workDir,
+				}, nil
+			}
+			oRes := tc.Oracle.Verify(oracle.Actual{
+				Stdout:   procRes.Stdout,
+				Stderr:   procRes.Stderr,
+				ExitCode: procRes.ExitCode,
+				WorkDir:  workDir,
+				Invoke:   invokeFn,
+			})
+			cr.Passed = oRes.Passed
+			cr.Message = oRes.Message
+			expectedText = oRes.Expected
+			if oRes.Actual != "" {
+				actualBytes = []byte(oRes.Actual)
+			} else {
+				actualBytes = procRes.Stdout
+			}
+		default:
+			// If no Oracle is supplied (e.g., streaming consumer case), require exit code 0.
+			if procRes.ExitCode != 0 {
+				cr.Passed = false
+				cr.Message = fmt.Sprintf("expected exit code 0, got %d", procRes.ExitCode)
+				expectedText = "exit=0"
+				actualBytes = procRes.Stdout
+			} else {
+				cr.Passed = true
+				cr.Message = "ok"
+			}
+		}
+
+		// Aggregate metrics across primary + all secondary act.Invoke sub-calls:
+		//   PeakRSSBytes    = max(primary, all subcalls)
+		//   Duration        = sum(primary, all subcalls)
+		//   InvocationCount = 1 + len(subcalls)
+		//   TimedOut        = primary.TimedOut || any(subcall.TimedOut)
+		if len(subcalls) > 0 {
+			totalDur := procRes.Duration
+			maxPeak := procRes.PeakRSSBytes
+			for _, sc := range subcalls {
+				totalDur += sc.Duration
+				if sc.PeakRSSBytes > maxPeak {
+					maxPeak = sc.PeakRSSBytes
+				}
+			}
+			cr.Duration = totalDur
+			cr.DurationMS = durationMS(totalDur)
+			cr.PeakRSSBytes = maxPeak
+			cr.WorkingRSSBytes = workingRSS(maxPeak, baseline.MBaseBytes)
+			cr.InvocationCount = 1 + len(subcalls)
+			if anySubTimedOut {
+				cr.TimedOut = true
+				cr.Passed = false
+				if cr.Message == "" || cr.Message == "ok" {
+					cr.Message = fmt.Sprintf("subcall_%d timed out (shared case timeout %s)", firstTimedOutSubIdx, timeout)
+				}
+				art.failedInvocation = fmt.Sprintf("subcall_%d", firstTimedOutSubIdx)
+			} else if !cr.Passed {
+				art.failedInvocation = fmt.Sprintf("subcall_%d", len(subcalls))
+			}
 		}
 	}
 
@@ -856,6 +1022,7 @@ func (r *Runner) runStressCase(
 			Sandbox:        tc.Sandbox,
 			Timeout:        sc.SmallTimeout,
 			Oracle:         sc.SmallOracle,
+			CustomRun:      sc.SmallCustomRun,
 		}
 		if smallTC.Argv == nil {
 			smallTC.Argv = tc.Argv
@@ -987,6 +1154,8 @@ func (r *Runner) runStressCase(
 	// Gate 2c: Optional custom stress check.
 	if tc.Stress != nil && tc.Stress.Check != nil {
 		metrics := StressMetricsFromResult(res, smallDur, baseline)
+		metrics.Stdout = mainArt.actualBytes
+		metrics.Stderr = mainArt.procRes.Stderr
 		if err := tc.Stress.Check(metrics); err != nil {
 			failures = append(failures, err.Error())
 		}

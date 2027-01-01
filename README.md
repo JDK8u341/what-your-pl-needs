@@ -48,11 +48,11 @@ what-your-pl-needs/
 │   ├── cmd/wypn/                 # CLI 入口（list / run / test / version）
 │   └── internal/                 # config / harness / oracle / report / suites
 ├── challenges/                   # 逐题精确规格书 SPEC.md（含 CLI 契约、伪代码、Gate 1/2 测试矩阵与复用声明）
-│   ├── 01-mininl/SPEC.md         # Stages 1–4 (#01–#40) 已就绪；Stages 5–10 按阶段陆续落地
+│   ├── 01-mininl/SPEC.md         # Stages 1–10 (#01–#100) 全部就绪
 │   ├── ...
-│   └── 40-aho-fuzzy/SPEC.md
+│   └── 100-plforge/SPEC.md
 └── reference/
-    └── go/                       # 净室 Go 参考实现（S1 coreio..tapx + S2 jsonx..logx + S3 binx..aeadx + S4 globx..triex，附 wypn.toml）
+    └── go/                       # 净室 Go 参考实现（覆盖 #01–#100：pkg/ + cmd/01..100 + #89–#90 C 夹具，附 wypn.toml）
 ```
 
 ---
@@ -78,15 +78,15 @@ cd ..
 wypn list
 ```
 
-### 3. 在净室 Go 参考实现上运行 Stages 1–4（`#01–#40`，`Passed = 40/40, Progress = 40`）
+### 3. 在净室 Go 参考实现上运行全部 100 题（`#01–#100`，`Passed = 100/100, Progress = 100`）
 
 ```bash
-wypn run --config reference/go/wypn.toml --only 1-40 --report report.json
+wypn run --config reference/go/wypn.toml --only 1-100 --report report.json
 ```
 
 常用调试选项：
-- 仅跑单题或子集：`wypn test 1,17,30,32,40 --config reference/go/wypn.toml` 或 `wypn test 31-40 --config reference/go/wypn.toml`
-- 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-40 --skip-stress`
+- 仅跑单题或子集：`wypn test 1,17,30,45,68,93,100 --config reference/go/wypn.toml` 或 `wypn test 91-100 --config reference/go/wypn.toml`
+- 跳过压力测试（开发期快速跑功能回归）：`wypn run --config reference/go/wypn.toml --only 1-100 --skip-stress`
 - 失败自动复现包：任意用例失败时，`wypn` 自动在 `.wypn-repro/<id>-<case>/` 下保存可重放复现包，包含 `meta.json`（完整命令参数、退出码、资源指标、往返 `act.Invoke` 子调用轨迹及大流/大夹具截断说明）、`stdin.bin`（超 1 MiB 流式 `StdinGen` 输入保存前 64 KiB `stdin_sample.bin` + 总字节数与 SHA-256）、`sandbox/`（`fs-sandbox` 初始输入夹具快照）、`subcall_<k>_{stdin,stdout,stderr}`（二次调用失败日志）、`expected.txt`、`actual.txt` 与 `stderr.txt`。
 
 ---
@@ -128,7 +128,7 @@ run_cmd = ["myvm", "{workdir}/challenges/{id}-{slug}/main.my"]
 然后按顺序从 `#01` 推进，随时查看你的 `Passed`、`Progress` 与 15 类设计压力健康度：
 
 ```bash
-wypn run --config path/to/your-pl/wypn.toml --only 1-40 --report mylang-report.json
+wypn run --config path/to/your-pl/wypn.toml --only 1-100 --report mylang-report.json
 ```
 
 ---
@@ -141,12 +141,12 @@ wypn run --config path/to/your-pl/wypn.toml --only 1-40 --report mylang-report.j
 | **S2** | `#11–#20` | 结构化数据、流式 XML、诊断与时钟 | `L1 → L2` | `Progress = 20` 实用数据处理与配置语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`jsonx..logx`） |
 | **S3** | `#21–#30` | 二进制编解码、位打包、密码学、压缩与大数 | `L1–L2` | `Progress = 30` 二进制与密码编解码完备语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`binx..aeadx`） |
 | **S4** | `#31–#40` | 自动机、文法分析、差异算法、时区与图算法 | `L1–L2` | `Progress = 40` 开发者工具与前端编译器就绪 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`globx..triex`） |
-| **S5** | `#41–#50` | OS 自动化、进程编排、WAL 持久化与本地 IPC | `L3` | `Progress = 50` 完整单机系统与构建语言 | 蓝图已定稿 |
-| **S6** | `#51–#60` | 网络编程与二进制/文本线协议栈 | `L4 → L5` | `Progress = 60` 生产级网络协议语言 | 蓝图已定稿 |
-| **S7** | `#61–#70` | 并发控制、弹性调度与 CP/AP 分布式一致性 | `L5` | `Progress = 70` 生产后端与分布式系统语言 | 蓝图已定稿 |
-| **S8** | `#71–#80` | 存储引擎、全文检索与数据密集型系统 | `L1+L3+L5` | `Progress = 80` 数据库级存储与分析语言 | 蓝图已定稿 |
-| **S9** | `#81–#90` | 计算密集、媒体仿真、PTY 编辑器与原生边界 | `L6` | `Progress = 90` 全谱系通用系统/应用语言 | 蓝图已定稿 |
-| **S10** | `#91–#100` | 语言工程、工具链（非强制自举）与多服务终考 | `L0–L6` | `Progress = 100` 工程完备通用编程语言 | 蓝图已定稿 |
+| **S5** | `#41–#50` | OS 自动化、进程编排、WAL 持久化与本地 IPC | `L3` | `Progress = 50` 完整单机系统与构建语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`walkx..jsonrpcx`） |
+| **S6** | `#51–#60` | 网络编程与二进制/文本线协议栈 | `L4 → L5` | `Progress = 60` 生产级网络协议语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`dnsx..btx`） |
+| **S7** | `#61–#70` | 并发控制、弹性调度与 CP/AP 分布式一致性 | `L5` | `Progress = 70` 生产后端与分布式系统语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`crawlerx..tx2pcx`） |
+| **S8** | `#71–#80` | 存储引擎、全文检索与数据密集型系统 | `L1+L3+L5` | `Progress = 80` 数据库级存储与分析语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`bptreex..pgraphx`） |
+| **S9** | `#81–#90` | 计算密集、媒体仿真、PTY 编辑器与原生边界 | `L6` | `Progress = 90` 全谱系通用系统/应用语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`tuix..ffix`） |
+| **S10** | `#91–#100` | 语言工程、工具链（非强制自举）与多服务终考 | `L0–L6` | `Progress = 100` 工程完备通用编程语言 | **已落地**（`SPEC.md` + `runner` 套件 + `reference/go`：`wasmx..plforgex`） |
 
 ---
 
@@ -166,6 +166,24 @@ wypn run --config path/to/your-pl/wypn.toml --only 1-40 --report mylang-report.j
 - Stage 4 逐题精确规格书（`#31–#40`，`globx`..`triex`）：
   - [`#31 glob-match`](./challenges/31-glob-match/SPEC.md) · [`#32 thompson-re`](./challenges/32-thompson-re/SPEC.md) · [`#33 commonmark`](./challenges/33-commonmark/SPEC.md) · [`#34 jsonpath-eval`](./challenges/34-jsonpath-eval/SPEC.md) · [`#35 myers-diff`](./challenges/35-myers-diff/SPEC.md)
   - [`#36 chrono-tz`](./challenges/36-chrono-tz/SPEC.md) · [`#37 doc-fmt`](./challenges/37-doc-fmt/SPEC.md) · [`#38 depgraph`](./challenges/38-depgraph/SPEC.md) · [`#39 peg-parse`](./challenges/39-peg-parse/SPEC.md) · [`#40 aho-fuzzy`](./challenges/40-aho-fuzzy/SPEC.md)
+- Stage 5 逐题精确规格书（`#41–#50`，`walkx`..`jsonrpcx`）：
+  - [`#41 fswalk`](./challenges/41-fswalk/SPEC.md) · [`#42 fs-snap`](./challenges/42-fs-snap/SPEC.md) · [`#43 minibuild`](./challenges/43-minibuild/SPEC.md) · [`#44 minish`](./challenges/44-minish/SPEC.md) · [`#45 proc-supervise`](./challenges/45-proc-supervise/SPEC.md)
+  - [`#46 tarbackup`](./challenges/46-tarbackup/SPEC.md) · [`#47 wal-kv`](./challenges/47-wal-kv/SPEC.md) · [`#48 bench-tap`](./challenges/48-bench-tap/SPEC.md) · [`#49 cdc-sync`](./challenges/49-cdc-sync/SPEC.md) · [`#50 jsonrpc-ipc`](./challenges/50-jsonrpc-ipc/SPEC.md)
+- Stage 6 逐题精确规格书（`#51–#60`，`dnsx`..`btx`）：
+  - [`#51 dns-wire`](./challenges/51-dns-wire/SPEC.md) · [`#52 http1-server`](./challenges/52-http1-server/SPEC.md) · [`#53 http1-client`](./challenges/53-http1-client/SPEC.md) · [`#54 resp-server`](./challenges/54-resp-server/SPEC.md) · [`#55 ws-server`](./challenges/55-ws-server/SPEC.md)
+  - [`#56 l7-proxy`](./challenges/56-l7-proxy/SPEC.md) · [`#57 rudp-stream`](./challenges/57-rudp-stream/SPEC.md) · [`#58 noise-tunnel`](./challenges/58-noise-tunnel/SPEC.md) · [`#59 mqtt-broker`](./challenges/59-mqtt-broker/SPEC.md) · [`#60 bittorrent-peer`](./challenges/60-bittorrent-peer/SPEC.md)
+- Stage 7 逐题精确规格书（`#61–#70`，`crawlerx`..`tx2pcx`）：
+  - [`#61 polite-crawler`](./challenges/61-polite-crawler/SPEC.md) · [`#62 resil-gateway`](./challenges/62-resil-gateway/SPEC.md) · [`#63 lease-jobq`](./challenges/63-lease-jobq/SPEC.md) · [`#64 commit-log`](./challenges/64-commit-log/SPEC.md) · [`#65 supervise-tree`](./challenges/65-supervise-tree/SPEC.md)
+  - [`#66 swim-gossip`](./challenges/66-swim-gossip/SPEC.md) · [`#67 delta-crdt`](./challenges/67-delta-crdt/SPEC.md) · [`#68 raft-kv`](./challenges/68-raft-kv/SPEC.md) · [`#69 mini-dynamo`](./challenges/69-mini-dynamo/SPEC.md) · [`#70 sharded-2pc`](./challenges/70-sharded-2pc/SPEC.md)
+- Stage 8 逐题精确规格书（`#71–#80`，`bptreex`..`pgraphx`）：
+  - [`#71 bptree-store`](./challenges/71-bptree-store/SPEC.md) · [`#72 lsm-store`](./challenges/72-lsm-store/SPEC.md) · [`#73 bm25-search`](./challenges/73-bm25-search/SPEC.md) · [`#74 columnar-ts`](./challenges/74-columnar-ts/SPEC.md) · [`#75 minisql`](./challenges/75-minisql/SPEC.md)
+  - [`#76 mvcc-aries`](./challenges/76-mvcc-aries/SPEC.md) · [`#77 stream-window`](./challenges/77-stream-window/SPEC.md) · [`#78 git-pack`](./challenges/78-git-pack/SPEC.md) · [`#79 artifact-reg`](./challenges/79-artifact-reg/SPEC.md) · [`#80 prop-graph`](./challenges/80-prop-graph/SPEC.md)
+- Stage 9 逐题精确规格书（`#81–#90`，`tuix`..`ffix`）：
+  - [`#81 pty-editor`](./challenges/81-pty-editor/SPEC.md) · [`#82 svg-raster`](./challenges/82-svg-raster/SPEC.md) · [`#83 bvh-ray`](./challenges/83-bvh-ray/SPEC.md) · [`#84 wav-fft`](./challenges/84-wav-fft/SPEC.md) · [`#85 reactive-sheet`](./challenges/85-reactive-sheet/SPEC.md)
+  - [`#86 physics2d`](./challenges/86-physics2d/SPEC.md) · [`#87 rv32im-emu`](./challenges/87-rv32im-emu/SPEC.md) · [`#88 elf64-audit`](./challenges/88-elf64-audit/SPEC.md) · [`#89 shm-ringbuf`](./challenges/89-shm-ringbuf/SPEC.md) · [`#90 c-ffi-bridge`](./challenges/90-c-ffi-bridge/SPEC.md)
+- Stage 10 逐题精确规格书（`#91–#100`，`wasmx`..`plforgex`）：
+  - [`#91 wasm1-vm`](./challenges/91-wasm1-vm/SPEC.md) · [`#92 miniml-tc`](./challenges/92-miniml-tc/SPEC.md) · [`#93 miniml-wasm`](./challenges/93-miniml-wasm/SPEC.md) · [`#94 cst-fmtlint`](./challenges/94-cst-fmtlint/SPEC.md) · [`#95 lsp-server`](./challenges/95-lsp-server/SPEC.md)
+  - [`#96 pubgrub-pkg`](./challenges/96-pubgrub-pkg/SPEC.md) · [`#97 hermetic-build`](./challenges/97-hermetic-build/SPEC.md) · [`#98 auth-gateway`](./challenges/98-auth-gateway/SPEC.md) · [`#99 obs-telemetry`](./challenges/99-obs-telemetry/SPEC.md) · [`#100 plforge`](./challenges/100-plforge/SPEC.md)
 
 ---
 
