@@ -381,11 +381,12 @@ func (e *moduleEnv) clone() *moduleEnv {
 }
 
 type inferer struct {
-	file   string
-	sf     *diagx.SourceFile
-	nextID int
-	diags  []Diagnostic
-	aliasG *graphx.Graph
+	file       string
+	sf         *diagx.SourceFile
+	nextID     int
+	diags      []Diagnostic
+	aliasG     *graphx.Graph
+	aliasSpans *mapx.Map[string, ByteSpan]
 }
 
 func (inf *inferer) freshTVar(level int) *TVar {
@@ -530,9 +531,10 @@ func isValue(e Expr) bool {
 func TypeCheck(file, src string) *CheckResult {
 	sf, _ := diagx.NewSourceFile(file, []byte(src))
 	inf := &inferer{
-		file:   file,
-		sf:     sf,
-		aliasG: graphx.NewEmptyGraph(),
+		file:       file,
+		sf:         sf,
+		aliasG:     graphx.NewEmptyGraph(),
+		aliasSpans: mapx.NewStringMap[ByteSpan](),
 	}
 	prog, parseErrs := ParseProgram(src)
 	for _, pe := range parseErrs {
@@ -550,7 +552,14 @@ func TypeCheck(file, src string) *CheckResult {
 	// Check type alias cycles via #38 graphx.
 	cyc := graphx.FindShortestCycle(inf.aliasG)
 	if cyc.HasCycle {
-		inf.emitDiag("E_CYCLIC_TYPE", "error", "cyclic type alias dependency: "+strings.Join(cyc.Cycle, " -> "), ByteSpan{Start: 0, End: 0}, "")
+		span := ByteSpan{}
+		for _, name := range cyc.Cycle {
+			if s, ok := inf.aliasSpans.Get(name); ok {
+				span = s
+				break
+			}
+		}
+		inf.emitDiag("E_CYCLIC_TYPE", "error", "cyclic type alias dependency: "+strings.Join(cyc.Cycle, " -> "), span, "")
 	}
 
 	hasErr := false
@@ -643,8 +652,9 @@ func (inf *inferer) processTypeDecl(env *moduleEnv, prefix string, td *TypeDecl)
 	switch rhs := td.RHS.(type) {
 	case *AliasRHS:
 		def.Kind = tkAlias
-		_ = inf.aliasG.AddNode(td.Name, 1)
-		inf.collectTypeRefs(td.Name, rhs.Type)
+		_ = inf.aliasG.AddNode(qualName, 1)
+		inf.aliasSpans.Put(qualName, td.Span)
+		inf.collectTypeRefs(env, prefix, qualName, rhs.Type)
 		target := inf.resolveTypeExpr(env, rhs.Type, paramMap, 0)
 		def.Alias = target
 	case *VariantRHS:
@@ -676,20 +686,57 @@ func (inf *inferer) processTypeDecl(env *moduleEnv, prefix string, td *TypeDecl)
 	}
 }
 
-func (inf *inferer) collectTypeRefs(from string, te TypeExpr) {
+func (inf *inferer) collectTypeRefs(env *moduleEnv, prefix, from string, te TypeExpr) {
 	switch x := te.(type) {
 	case *TNameExpr:
-		_ = inf.aliasG.AddNode(x.Name, 1)
-		_ = inf.aliasG.AddEdge(from, x.Name)
+		// Use actual resolved names across modules. For an unresolved forward
+		// reference, retain a qualified syntactic name so a later declaration
+		// can close an alias cycle without conflating unrelated local names.
+		name := x.Name
+		target := env
+		if len(x.ModPath) > 0 {
+			name = strings.Join(x.ModPath, ".") + "." + x.Name
+			for i, part := range x.ModPath {
+				var sub *moduleEnv
+				var ok bool
+				if i == 0 {
+					sub, ok = target.getModule(part)
+				} else {
+					sub, ok = target.Modules.Get(part)
+				}
+				if !ok {
+					target = nil
+					break
+				}
+				target = sub
+			}
+		}
+		if prefix != "" {
+			name = prefix + "." + name
+		}
+		if target != nil {
+			var td *typeDef
+			var ok bool
+			if len(x.ModPath) == 0 {
+				td, ok = target.getType(x.Name)
+			} else {
+				td, ok = target.Types.Get(x.Name)
+			}
+			if ok {
+				name = td.Name
+			}
+		}
+		_ = inf.aliasG.AddNode(name, 1)
+		_ = inf.aliasG.AddEdge(from, name)
 		for _, a := range x.Args {
-			inf.collectTypeRefs(from, a)
+			inf.collectTypeRefs(env, prefix, from, a)
 		}
 	case *TArrowExpr:
-		inf.collectTypeRefs(from, x.From)
-		inf.collectTypeRefs(from, x.To)
+		inf.collectTypeRefs(env, prefix, from, x.From)
+		inf.collectTypeRefs(env, prefix, from, x.To)
 	case *TTupleExpr:
 		for _, el := range x.Elems {
-			inf.collectTypeRefs(from, el)
+			inf.collectTypeRefs(env, prefix, from, el)
 		}
 	}
 }

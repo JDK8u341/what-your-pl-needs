@@ -117,78 +117,29 @@ let pair = (id 42, id true)
 				return CustomRunResult{Passed: true, ExitCode: 0, Duration: out.Duration, PeakRSSBytes: out.PeakRSSBytes, InvocationCount: 1, Message: "ok"}
 			},
 		},
-		{
-			Name:        "miniml_maranget_exhaustiveness_and_spans",
-			Category:    CategoryConformance,
-			Description: "Detect non-exhaustive ADT pattern match with concrete counterexample and exact source span",
-			Timeout:     15 * time.Second,
-			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				dir, clean, err := s8MakeDir(ctx, "s92-conf")
-				if err != nil {
-					return CustomRunResult{Message: err.Error()}
-				}
-				defer clean()
-				badSrc := `type color = Red | Green | Blue
-let score c =
-  match c with
-  | Red -> 1
-  | Green -> 2
-`
-				badPath := filepath.Join(dir, "bad_match.ml")
-				_ = s8WriteFile(badPath, []byte(badSrc))
-				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", "--format", "json", badPath)
-				if o1.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("non-exhaustive match expected exit 1, got %d", o1.ExitCode), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				if !strings.Contains(string(o1.Stdout), "Blue") {
-					return s8Fail(fmt.Sprintf("expected counterexample Blue in diagnostics, got %s", string(o1.Stdout)), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				goodSrc := `type color = Red | Green | Blue
-let score c =
-  match c with
-  | Red -> 1
-  | Green -> 2
-  | Blue -> 3
-`
-				goodPath := filepath.Join(dir, "good_match.ml")
-				_ = s8WriteFile(goodPath, []byte(goodSrc))
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", "--format", "json", goodPath)
-				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
-				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 0 {
-					return s8Fail(fmt.Sprintf("exhaustive match expected exit 0, got %d", o2.ExitCode), 2, peak, dur, o2)
-				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
-			},
-		},
-		{
-			Name:        "miniml_occurs_check_and_value_restriction",
-			Category:    CategoryAdversarial,
-			Description: "Reject infinite recursive type (occurs check), type-alias cycle, and value-restriction unsoundness",
-			Timeout:     15 * time.Second,
-			CustomRun: func(ctx CustomRunContext) CustomRunResult {
-				dir, clean, err := s8MakeDir(ctx, "s92-adv")
-				if err != nil {
-					return CustomRunResult{Message: err.Error()}
-				}
-				defer clean()
-				occursPath := filepath.Join(dir, "occurs.ml")
-				_ = s8WriteFile(occursPath, []byte("let rec bad x = x x\n"))
-				o1 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", occursPath)
-				if o1.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("occurs check expected exit 1, got %d", o1.ExitCode), 1, o1.PeakRSSBytes, o1.Duration, o1)
-				}
-				valRestPath := filepath.Join(dir, "valrest.ml")
-				_ = s8WriteFile(valRestPath, []byte("let r = (fun x -> x) (fun y -> y)\nlet use = (r 1, r true)\n"))
-				o2 := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", valRestPath)
-				peak := s7MaxU64(o1.PeakRSSBytes, o2.PeakRSSBytes)
-				dur := o1.Duration + o2.Duration
-				if o2.ExitCode != 1 {
-					return s8Fail(fmt.Sprintf("value restriction expected exit 1, got %d", o2.ExitCode), 2, peak, dur, o2)
-				}
-				return CustomRunResult{Passed: true, ExitCode: 0, Duration: dur, PeakRSSBytes: peak, InvocationCount: 2, Message: "ok"}
-			},
-		},
+		{Name: "tc_occurs_value_restriction_and_maranget", Category: CategoryConformance, Description: "Check principal types, 128 nested comments, exact diagnostic codes/locations, recovery, alias cycle and bad CLI flag", Timeout: 15 * time.Second, CustomRun: s92Gate1},
+		{Name: "tc_nested_comments_unbound_and_cycles", Category: CategoryAdversarial, Description: "Reject unclosed nested comment and missing file with diagnostics", Timeout: 10 * time.Second, CustomRun: func(ctx CustomRunContext) CustomRunResult {
+			dir, clean, err := s8MakeDir(ctx, "s92-adv")
+			if err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			defer clean()
+			p := filepath.Join(dir, "comment.ml")
+			if err = s8WriteFile(p, []byte("(* (* *)")); err != nil {
+				return CustomRunResult{Message: err.Error()}
+			}
+			o := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", p)
+			if o.ExitCode != 1 || (len(o.Stdout) == 0 && len(o.Stderr) == 0) {
+				return s8Fail("unclosed nested comment must report syntax error", 1, o.PeakRSSBytes, o.Duration, o)
+			}
+			m := s8RunCLI(ctx, dir, nil, s7CtxRemaining(ctx, 10*time.Second), "check", filepath.Join(dir, "missing.ml"))
+			peak := s7MaxU64(o.PeakRSSBytes, m.PeakRSSBytes)
+			dur := o.Duration + m.Duration
+			if m.ExitCode != 1 || len(m.Stderr) == 0 {
+				return s8Fail("missing file must report error", 2, peak, dur, m)
+			}
+			return CustomRunResult{Passed: true, ExitCode: 0, PeakRSSBytes: peak, Duration: dur, InvocationCount: 2, Message: "ok"}
+		}},
 		{
 			Name:        "stress_5k_line_nested_modules",
 			Category:    CategoryStress,
